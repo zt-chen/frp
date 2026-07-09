@@ -45,11 +45,23 @@ const (
 	// size check uses the current MTU estimate WITHOUT accounting for
 	// packet headers/AEAD overhead: frames in that gray zone are accepted
 	// and then silently dropped at packing time — a deterministic
-	// blackhole for those sizes. Stay well below the minimum QUIC packet
-	// budget (1252-byte initial packets minus ~50 bytes of overhead) so a
-	// frame that passes here always fits; anything larger falls back to
-	// the reliable stream.
-	dgramFrameBudget = 1180
+	// blackhole for those sizes. quic-go's DPLPMTUD probes up to a
+	// 1452-byte UDP payload and converges within 20 bytes of the true
+	// path limit, so on any path carrying >=1472-byte IP packets the MTU
+	// estimate reaches at least 1428. Stay >=48 bytes under that
+	// (~28 bytes short-header+AEAD+frame overhead, rest margin) so a
+	// frame that passes here always fits once discovery converges;
+	// anything larger — including sends before convergence, rejected via
+	// DatagramTooLargeError — falls back to the reliable stream.
+	//
+	// Paths with a sub-1428 UDP path MTU would blackhole frames between
+	// (pathMTU-28) and 1380: DPLPMTUD converges below the budget, the
+	// pre-check here passes, packing drops the frame. Keep tunnel-side
+	// MTUs sized so encoded frames stay under this budget with room to
+	// spare, and verify the deployment path (currently CN<->VPS, path
+	// MTU 1476 IP / 1448 UDP-payload measured both directions 2026-07)
+	// still carries it after any provider change.
+	dgramFrameBudget = 1380
 )
 
 // ErrDatagramTooLarge is returned by Send when the frame exceeds what the
