@@ -39,6 +39,21 @@ type QUICOptions struct {
 	KeepalivePeriod    int `json:"keepalivePeriod,omitempty"`
 	MaxIdleTimeout     int `json:"maxIdleTimeout,omitempty"`
 	MaxIncomingStreams int `json:"maxIncomingStreams,omitempty"`
+	// InitialPacketSize is the UDP payload size QUIC packets start at
+	// (0 = quic-go's 1280 default). quic-go's path-MTU discovery resets
+	// to this size on every path migration, and NAT rebinding migrates
+	// the path every few minutes on consumer uplinks — with the default,
+	// the MTU estimate never finishes climbing and large QUIC datagrams
+	// (udp proxies with quicDatagrams) are silently dropped at packing
+	// time. Set it ~30-60 bytes below the measured end-to-end path MTU
+	// (payload = pathMTU - 28) so the full datagram frame budget
+	// (InitialPacketSize - 100, see pkg/proto/udp) is usable from the
+	// first packet. Set the same value on frps and frpc; each side's
+	// send direction is governed by its own setting. If the path can't
+	// carry packets of this size the QUIC handshake fails loudly
+	// (connection never establishes) instead of degrading. Values are
+	// clamped to quic-go's accepted range [1200, 1452].
+	InitialPacketSize int `json:"initialPacketSize,omitempty"`
 }
 
 func (c *QUICOptions) Complete() {

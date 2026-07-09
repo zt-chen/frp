@@ -32,6 +32,7 @@ import (
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/transport"
+	protoudp "github.com/fatedier/frp/pkg/proto/udp"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
@@ -123,6 +124,8 @@ func (c *defaultConnectorImpl) Open() error {
 		}
 		tlsConfig.NextProtos = []string{"frp"}
 
+		initialPacketSize := protoudp.ClampQUICInitialPacketSize(c.cfg.Transport.QUIC.InitialPacketSize)
+		protoudp.SetDatagramBudgetForInitialPacketSize(int(initialPacketSize))
 		conn, err := quic.DialAddr(
 			c.ctx,
 			net.JoinHostPort(c.cfg.ServerAddr, strconv.Itoa(c.cfg.ServerPort)),
@@ -131,16 +134,9 @@ func (c *defaultConnectorImpl) Open() error {
 				MaxIncomingStreams: int64(c.cfg.Transport.QUIC.MaxIncomingStreams),
 				KeepAlivePeriod:    time.Duration(c.cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
 				EnableDatagrams:    true, // for udp proxies with quicDatagrams (RFC 9221)
-				// Start at 1408-byte packets instead of quic-go's 1280
-				// default. DPLPMTUD resets to the initial size on every
-				// path migration, and NAT rebinding (common on consumer
-				// CN uplinks) migrates the path every few minutes — the
-				// estimate never finishes climbing, and datagram frames
-				// near the budget get silently dropped at packing time.
-				// 1408 + 28 IP/UDP = 1436-byte packets; the deployed
-				// path carries 1476. If a future path can't carry 1436,
-				// the connection fails loudly rather than degrading.
-				InitialPacketSize: 1408,
+				// Keeps datagram capacity stable across the DPLPMTUD reset
+				// on every NAT-rebind path migration; see QUICOptions.
+				InitialPacketSize: initialPacketSize,
 			})
 		if err != nil {
 			return err

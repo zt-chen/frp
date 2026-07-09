@@ -38,6 +38,7 @@ import (
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/nathole"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
+	protoudp "github.com/fatedier/frp/pkg/proto/udp"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/ssh"
 	"github.com/fatedier/frp/pkg/transport"
@@ -262,15 +263,16 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.QUICBindPort))
 		quicTLSCfg := tlsConfig.Clone()
 		quicTLSCfg.NextProtos = []string{"frp"}
+		initialPacketSize := protoudp.ClampQUICInitialPacketSize(cfg.Transport.QUIC.InitialPacketSize)
+		protoudp.SetDatagramBudgetForInitialPacketSize(int(initialPacketSize))
 		svr.quicListener, err = quic.ListenAddr(address, quicTLSCfg, &quic.Config{
 			MaxIdleTimeout:     time.Duration(cfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
 			MaxIncomingStreams: int64(cfg.Transport.QUIC.MaxIncomingStreams),
 			KeepAlivePeriod:    time.Duration(cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
 			EnableDatagrams:    true, // for udp proxies with quicDatagrams (RFC 9221)
-			// See client/connector.go: keep the packet size at 1408 from
-			// the first packet so datagram capacity survives the DPLPMTUD
-			// reset on every NAT-rebind path migration.
-			InitialPacketSize: 1408,
+			// Keeps datagram capacity stable across the DPLPMTUD reset
+			// on every NAT-rebind path migration; see QUICOptions.
+			InitialPacketSize: initialPacketSize,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
