@@ -30,6 +30,7 @@ import (
 	"github.com/fatedier/golib/net/mux"
 	fmux "github.com/hashicorp/yamux"
 	quic "github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlog"
 	"github.com/samber/lo"
 
 	"github.com/fatedier/frp/pkg/auth"
@@ -276,6 +277,10 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			// Fixed-rate Brutal sender when configured (applies to ALL
 			// quic clients of this listener); see QUICOptions.
 			BrutalBandwidth: protoudp.BrutalBandwidthBytes(cfg.Transport.QUIC.BrutalBandwidthMbps),
+			// No-op unless the QLOGDIR env var is set; then writes
+			// per-connection qlog traces there (cwnd/rtt/loss/mtu time
+			// series) for diagnosing connection degradation.
+			Tracer: qlog.DefaultConnectionTracer,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)

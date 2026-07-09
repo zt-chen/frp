@@ -26,6 +26,7 @@ import (
 	libnet "github.com/fatedier/golib/net"
 	fmux "github.com/hashicorp/yamux"
 	quic "github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlog"
 	"github.com/samber/lo"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -139,6 +140,10 @@ func (c *defaultConnectorImpl) Open() error {
 				InitialPacketSize: initialPacketSize,
 				// Fixed-rate Brutal sender when configured; see QUICOptions.
 				BrutalBandwidth: protoudp.BrutalBandwidthBytes(c.cfg.Transport.QUIC.BrutalBandwidthMbps),
+				// No-op unless the QLOGDIR env var is set; then writes
+				// per-connection qlog traces there (cwnd/rtt/loss/mtu
+				// time series) for diagnosing connection degradation.
+				Tracer: qlog.DefaultConnectionTracer,
 			})
 		if err != nil {
 			return err
