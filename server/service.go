@@ -277,6 +277,8 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			// Fixed-rate Brutal sender when configured (applies to ALL
 			// quic clients of this listener); see QUICOptions.
 			BrutalBandwidth: protoudp.BrutalBandwidthBytes(cfg.Transport.QUIC.BrutalBandwidthMbps),
+			// "bbr" or ""/cubic; see QUICOptions.Congestion.
+			CongestionControl: cfg.Transport.QUIC.Congestion,
 			// No-op unless the QLOGDIR env var is set; then writes
 			// per-connection qlog traces there (cwnd/rtt/loss/mtu time
 			// series) for diagnosing connection degradation.

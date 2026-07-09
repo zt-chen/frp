@@ -17,10 +17,11 @@ func NewAckHandler(
 	clientAddressValidated bool,
 	enableECN bool,
 	brutalBandwidth uint64, // fork extension: fixed-rate Brutal sender when non-zero
+	congestionControl string, // fork extension: "bbr" selects the BBR sender
 	pers protocol.Perspective,
 	tracer *logging.ConnectionTracer,
 	logger utils.Logger,
 ) (SentPacketHandler, ReceivedPacketHandler) {
-	sph := newSentPacketHandler(initialPacketNumber, initialMaxDatagramSize, rttStats, connStats, clientAddressValidated, enableECN, brutalBandwidth, pers, tracer, logger)
+	sph := newSentPacketHandler(initialPacketNumber, initialMaxDatagramSize, rttStats, connStats, clientAddressValidated, enableECN, brutalBandwidth, congestionControl, pers, tracer, logger)
 	return sph, newReceivedPacketHandler(sph, logger)
 }

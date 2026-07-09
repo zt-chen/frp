@@ -311,6 +311,7 @@ var newConnection = func(
 		clientAddressValidated,
 		s.conn.capabilities().ECN,
 		s.config.BrutalBandwidth,
+		s.config.CongestionControl,
 		s.perspective,
 		s.tracer,
 		s.logger,
@@ -427,6 +428,7 @@ var newClientConnection = func(
 		false, // has no effect
 		s.conn.capabilities().ECN,
 		s.config.BrutalBandwidth,
+		s.config.CongestionControl,
 		s.perspective,
 		s.tracer,
 		s.logger,

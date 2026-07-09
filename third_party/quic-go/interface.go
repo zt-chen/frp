@@ -184,6 +184,11 @@ type Config struct {
 	// part of upstream quic-go. Use on paths where loss is policing or
 	// line noise rather than congestion; size it to the known line rate.
 	BrutalBandwidth uint64
+	// CongestionControl selects the congestion controller for this
+	// endpoint's sends: "" or "cubic" for the default RFC 9002 sender,
+	// "bbr" for the BBRv1 port (fork extension, from apernet/hysteria).
+	// Ignored when BrutalBandwidth is set.
+	CongestionControl string
 	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899).
 	// This allows the sending of QUIC packets that fully utilize the available MTU of the path.
 	// Path MTU discovery is only available on systems that allow setting of the Don't Fragment (DF) bit.

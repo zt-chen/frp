@@ -66,6 +66,15 @@ type QUICOptions struct {
 	// starves everything else sharing it. Deliberately unfair to
 	// competing congestion-controlled traffic.
 	BrutalBandwidthMbps int `json:"brutalBandwidthMbps,omitempty"`
+	// Congestion selects this endpoint's QUIC congestion controller:
+	// "" or "cubic" for the stock RFC 9002 sender, "bbr" for the BBRv1
+	// port (from apernet/hysteria via our quic-go fork). BBR models
+	// bandwidth x RTT instead of reacting to loss: use it on lossy
+	// long-RTT paths, and to avoid the cubic cwnd ratchet on mostly-idle
+	// connections (sparse loss cuts compound while application-limited
+	// periods never regrow the window — throughput decays over hours).
+	// Ignored when BrutalBandwidthMbps is set.
+	Congestion string `json:"congestion,omitempty"`
 }
 
 func (c *QUICOptions) Complete() {

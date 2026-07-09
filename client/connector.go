@@ -140,6 +140,8 @@ func (c *defaultConnectorImpl) Open() error {
 				InitialPacketSize: initialPacketSize,
 				// Fixed-rate Brutal sender when configured; see QUICOptions.
 				BrutalBandwidth: protoudp.BrutalBandwidthBytes(c.cfg.Transport.QUIC.BrutalBandwidthMbps),
+				// "bbr" or ""/cubic; see QUICOptions.Congestion.
+				CongestionControl: c.cfg.Transport.QUIC.Congestion,
 				// No-op unless the QLOGDIR env var is set; then writes
 				// per-connection qlog traces there (cwnd/rtt/loss/mtu
 				// time series) for diagnosing connection degradation.

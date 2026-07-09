@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/internal/congestion"
+	"github.com/quic-go/quic-go/internal/congestion/bbr"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
@@ -109,9 +110,14 @@ type sentPacketHandler struct {
 
 	perspective protocol.Perspective
 
-	// fork extension: when non-zero, use the fixed-rate Brutal sender
-	// (bytes/s) instead of cubic — including after path-migration resets.
-	brutalBandwidth uint64
+	// fork extensions: congestion controller selection (surviving
+	// path-migration resets) + batched ack/loss event dispatch for
+	// senders implementing congestion.SendAlgorithmEx (BBR).
+	brutalBandwidth   uint64
+	congestionControl string
+	exSender          congestion.SendAlgorithmEx
+	pendingAcked      []congestion.AckedPacketInfo
+	pendingLost       []congestion.LostPacketInfo
 
 	tracer *logging.ConnectionTracer
 	logger utils.Logger
@@ -121,6 +127,35 @@ var (
 	_ SentPacketHandler = &sentPacketHandler{}
 	_ sentPacketTracker = &sentPacketHandler{}
 )
+
+// newCongestionSender selects the congestion controller (fork extension):
+// Brutal when a fixed bandwidth is set, BBR when requested, cubic otherwise.
+func newCongestionSender(
+	brutalBandwidth uint64,
+	congestionControl string,
+	rttStats *utils.RTTStats,
+	connStats *utils.ConnectionStats,
+	initialMaxDatagramSize protocol.ByteCount,
+	tracer *logging.ConnectionTracer,
+) congestion.SendAlgorithmWithDebugInfos {
+	switch {
+	case brutalBandwidth > 0:
+		return congestion.NewBrutalSender(rttStats, initialMaxDatagramSize, brutalBandwidth)
+	case congestionControl == "bbr":
+		sender := bbr.NewBbrSender(bbr.DefaultClock{}, initialMaxDatagramSize, bbr.ProfileStandard)
+		sender.SetRTTStatsProvider(rttStats)
+		return sender
+	default:
+		return congestion.NewCubicSender(
+			congestion.DefaultClock{},
+			rttStats,
+			connStats,
+			initialMaxDatagramSize,
+			true, // use Reno
+			tracer,
+		)
+	}
+}
 
 // clientAddressValidated indicates whether the address was validated beforehand by an address validation token.
 // If the address was validated, the amplification limit doesn't apply. It has no effect for a client.
@@ -132,23 +167,12 @@ func newSentPacketHandler(
 	clientAddressValidated bool,
 	enableECN bool,
 	brutalBandwidth uint64,
+	congestionControl string,
 	pers protocol.Perspective,
 	tracer *logging.ConnectionTracer,
 	logger utils.Logger,
 ) *sentPacketHandler {
-	var sender congestion.SendAlgorithmWithDebugInfos
-	if brutalBandwidth > 0 {
-		sender = congestion.NewBrutalSender(rttStats, initialMaxDatagramSize, brutalBandwidth)
-	} else {
-		sender = congestion.NewCubicSender(
-			congestion.DefaultClock{},
-			rttStats,
-			connStats,
-			initialMaxDatagramSize,
-			true, // use Reno
-			tracer,
-		)
-	}
+	sender := newCongestionSender(brutalBandwidth, congestionControl, rttStats, connStats, initialMaxDatagramSize, tracer)
 
 	h := &sentPacketHandler{
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
@@ -161,10 +185,12 @@ func newSentPacketHandler(
 		connStats:                      connStats,
 		congestion:                     sender,
 		brutalBandwidth:                brutalBandwidth,
+		congestionControl:              congestionControl,
 		perspective:                    pers,
 		tracer:                         tracer,
 		logger:                         logger,
 	}
+	h.exSender, _ = h.congestion.(congestion.SendAlgorithmEx)
 	if enableECN {
 		h.enableECN = true
 		h.ecnTracker = newECNTracker(logger, tracer)
@@ -407,6 +433,9 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	for _, p := range ackedPackets {
 		if p.includedInBytesInFlight && !p.declaredLost {
 			h.congestion.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
+			if h.exSender != nil {
+				h.pendingAcked = append(h.pendingAcked, congestion.AckedPacketInfo{PacketNumber: p.PacketNumber, BytesAcked: p.Length, ReceivedTime: rcvTime})
+			}
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
 			acked1RTTPacket = true
@@ -416,6 +445,8 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 			putPacket(p.packet)
 		}
 	}
+
+	h.dispatchCongestionEventEx(priorInFlight, rcvTime)
 
 	// detect spurious losses for application data packets, if the ACK was not reordered
 	if encLevel == protocol.Encryption1RTT && largestAcked == pnSpace.largestAcked {
@@ -799,6 +830,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				h.queueFramesForRetransmission(p)
 				if !p.IsPathMTUProbePacket {
 					h.congestion.OnCongestionEvent(pn, p.Length, priorInFlight)
+					if h.exSender != nil {
+						h.pendingLost = append(h.pendingLost, congestion.LostPacketInfo{PacketNumber: pn, BytesLost: p.Length})
+					}
 				}
 				if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
 					h.ecnTracker.LostPacket(pn)
@@ -825,6 +859,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		}
 		// Early retransmit or time loss detection
 		h.detectLostPackets(now, encLevel)
+		h.dispatchCongestionEventEx(h.bytesInFlight, now)
 		return nil
 	}
 
@@ -1068,17 +1103,18 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.appDataPackets.history.PathProbes() {
 		h.appDataPackets.history.RemovePathProbe(pn)
 	}
-	if h.brutalBandwidth > 0 {
-		h.congestion = congestion.NewBrutalSender(h.rttStats, initialMaxDatagramSize, h.brutalBandwidth)
-	} else {
-		h.congestion = congestion.NewCubicSender(
-			congestion.DefaultClock{},
-			h.rttStats,
-			h.connStats,
-			initialMaxDatagramSize,
-			true, // use Reno
-			h.tracer,
-		)
-	}
+	h.congestion = newCongestionSender(h.brutalBandwidth, h.congestionControl, h.rttStats, h.connStats, initialMaxDatagramSize, h.tracer)
+	h.exSender, _ = h.congestion.(congestion.SendAlgorithmEx)
 	h.setLossDetectionTimer(now)
+}
+
+// dispatchCongestionEventEx delivers the ack/loss details collected during
+// the current processing pass to an Ex-capable sender (fork extension).
+func (h *sentPacketHandler) dispatchCongestionEventEx(priorInFlight protocol.ByteCount, eventTime monotime.Time) {
+	if h.exSender == nil || (len(h.pendingAcked) == 0 && len(h.pendingLost) == 0) {
+		return
+	}
+	h.exSender.OnCongestionEventEx(priorInFlight, eventTime, h.pendingAcked, h.pendingLost)
+	h.pendingAcked = h.pendingAcked[:0]
+	h.pendingLost = h.pendingLost[:0]
 }
