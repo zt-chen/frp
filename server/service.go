@@ -267,6 +267,10 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			MaxIncomingStreams: int64(cfg.Transport.QUIC.MaxIncomingStreams),
 			KeepAlivePeriod:    time.Duration(cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
 			EnableDatagrams:    true, // for udp proxies with quicDatagrams (RFC 9221)
+			// See client/connector.go: keep the packet size at 1408 from
+			// the first packet so datagram capacity survives the DPLPMTUD
+			// reset on every NAT-rebind path migration.
+			InitialPacketSize: 1408,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
