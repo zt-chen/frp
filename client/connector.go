@@ -137,6 +137,8 @@ func (c *defaultConnectorImpl) Open() error {
 				// Keeps datagram capacity stable across the DPLPMTUD reset
 				// on every NAT-rebind path migration; see QUICOptions.
 				InitialPacketSize: initialPacketSize,
+				// Fixed-rate Brutal sender when configured; see QUICOptions.
+				BrutalBandwidth: protoudp.BrutalBandwidthBytes(c.cfg.Transport.QUIC.BrutalBandwidthMbps),
 			})
 		if err != nil {
 			return err

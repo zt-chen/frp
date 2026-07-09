@@ -54,6 +54,18 @@ type QUICOptions struct {
 	// (connection never establishes) instead of degrading. Values are
 	// clamped to quic-go's accepted range [1200, 1452].
 	InitialPacketSize int `json:"initialPacketSize,omitempty"`
+	// BrutalBandwidthMbps, when non-zero, replaces the loss-based (cubic)
+	// congestion controller on this endpoint's QUIC sends with the
+	// fixed-rate Brutal sender (ported from apernet/hysteria into our
+	// quic-go fork): pace at this rate regardless of loss, compensating
+	// for observed loss (rate / ack-rate). Use on paths where loss is
+	// policing/line noise rather than congestion. Each side sets its own
+	// SEND rate: on frps this governs server->client traffic, on frpc
+	// client->server. Size it to the known line rate of that direction —
+	// setting it above the line just burns the line with retransmits and
+	// starves everything else sharing it. Deliberately unfair to
+	// competing congestion-controlled traffic.
+	BrutalBandwidthMbps int `json:"brutalBandwidthMbps,omitempty"`
 }
 
 func (c *QUICOptions) Complete() {

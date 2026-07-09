@@ -76,6 +76,16 @@ func ClampQUICInitialPacketSize(size int) uint16 {
 	return uint16(min(max(size, 1200), 1452))
 }
 
+// BrutalBandwidthBytes converts the configured Mbps rate to the bytes/s
+// value the quic-go fork's Config.BrutalBandwidth expects; 0 stays 0
+// (loss-based congestion control).
+func BrutalBandwidthBytes(mbps int) uint64 {
+	if mbps <= 0 {
+		return 0
+	}
+	return uint64(mbps) * 1_000_000 / 8
+}
+
 // ErrDatagramTooLarge is returned by Send when the frame exceeds what the
 // QUIC connection can currently carry; callers should fall back to the
 // reliable work-connection stream for that packet.

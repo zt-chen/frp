@@ -273,6 +273,9 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			// Keeps datagram capacity stable across the DPLPMTUD reset
 			// on every NAT-rebind path migration; see QUICOptions.
 			InitialPacketSize: initialPacketSize,
+			// Fixed-rate Brutal sender when configured (applies to ALL
+			// quic clients of this listener); see QUICOptions.
+			BrutalBandwidth: protoudp.BrutalBandwidthBytes(cfg.Transport.QUIC.BrutalBandwidthMbps),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
