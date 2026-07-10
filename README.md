@@ -7,6 +7,59 @@
 
 [README](README.md) | [中文文档](README_zh.md)
 
+---
+
+## About this fork (`udp-quic-datagrams` / `udp-quic-datagrams-brutal`)
+
+This is frp v0.69.1 plus a set of QUIC-transport changes built to make a UDP
+service relayed over a **lossy, long-RTT path** (a UK↔CN ocserv/DTLS VPN,
+172 ms RTT, 1–30 % bursty loss on one leg) perform close to the raw line
+instead of collapsing. All features are opt-in via config and negotiate per
+proxy — stock peers keep working (they just stay on the stream path).
+
+### What changed, and what it bought
+
+| Change | Problem it fixes | Measured effect (UK↔CN tunnel) |
+|---|---|---|
+| **`quicDatagrams` on udp proxies** — relay packets as unreliable QUIC datagrams (RFC 9221) with a compact binary frame instead of JSON/base64 over one reliable stream | Loss on the wire became head-of-line-blocking retransmits: nested congestion control collapsed the relay to a fraction of the line | Lossy-leg A/B at 55 M offered: **datagrams 50.7 M @ 7.8 % loss ≈ raw line; stream 25.7 M @ 51 %**. End-to-end single stream 2/11 → ~30/37 Mbit/s |
+| **`transport.quic.initialPacketSize`** — start (and floor) QUIC packets at a configured size; the udp datagram frame budget derives from it (`size − 100`) | quic-go's DPLPMTUD resets to 1280 on every path migration, and NAT rebinding migrates the path every few minutes — the MTU estimate never converges and near-budget datagrams are **silently dropped at packing time** | Set to 1420 (path MTU 1476): tunnel MTU raised 1100 → 1240, ~20 % higher single-flow ceiling from the larger MSS, no more size blackholes |
+| **`transport.quic.congestion = "bbr"`** — BBRv1 sender (ported from apernet/hysteria) selected per endpoint; the vendored quic-go fork adds a batched ack/loss event hook (`SendAlgorithmEx`) for its bandwidth sampler | **Connection aging**: cubic on a mostly-idle connection ratchets its cwnd down — sparse loss events cut multiplicatively while application-limited idle never regrows (qlog-observed 3.7 MB → 647 KB in 60 min, throughput −2× per 1.5 h) | netns (150 ms, 1 % loss): **BBR 44 M steady vs cubic 1 M**. Live: throughput at conn-age 100 min *better than fresh* (45.5 M vs 28.8 baseline) where cubic had decayed to 16–23 M |
+| **`transport.quic.brutalBandwidthMbps`** — fixed-rate Brutal sender (also from hysteria), paces at the configured rate regardless of loss | Paths where loss is pure policing/noise and any loss-reacting CC underuses the line | Kept available but **off by default**: on this path the evening loss is congestion-type, and a right-sized Brutal lost to adaptive CC (32 vs 43 M). Use only with a known, stable line rate |
+| **`QLOGDIR` env** — per-connection qlog traces (cwnd/RTT/loss/MTU time series), no-op when unset | QUIC internals are invisible to kernel tools; the aging diagnosis needed cwnd over time | This is how the cubic ratchet was found |
+
+The quic-go changes live in `third_party/quic-go` (vendored v0.55.0 via a
+`go.mod` replace): `Config.InitialPacketSize` interplay fixes,
+`Config.BrutalBandwidth`, `Config.CongestionControl`, the
+`congestion.SendAlgorithmEx` dispatch in the ackhandler, and the
+`internal/congestion/bbr` / `BrutalSender` ports (MIT, from
+apernet/hysteria).
+
+### Config example
+
+```toml
+# frpc.toml (mirror initialPacketSize/congestion in frps.toml)
+transport.protocol = "quic"
+transport.quic.initialPacketSize = 1420   # ≈ measured path MTU − 28, both directions
+transport.quic.congestion = "bbr"         # cubic default; "bbr" for lossy/idle paths
+#transport.quic.brutalBandwidthMbps = 45  # fixed-rate lane, overrides congestion
+
+[[proxies]]
+name = "myudp"
+type = "udp"
+localIP = "127.0.0.1"
+localPort = 10443
+remotePort = 10443
+quicDatagrams = true   # unreliable datagram fast path (negotiated per proxy)
+```
+
+Sizing rule of thumb: the relayed UDP payload + 38 (DTLS overhead, if any)
++ ~33 (frame header) must stay under `initialPacketSize − 100`, and
+`initialPacketSize + 28` must fit the *measured* end-to-end path MTU in both
+directions — a too-large value fails the QUIC handshake loudly. Deploy new
+binaries before adding new config keys (frp rejects unknown TOML fields).
+
+---
+
 ## Sponsors
 
 frp is an open source project with its ongoing development made possible entirely by the support of our awesome sponsors. If you'd like to join them, please consider [sponsoring frp's development](https://github.com/sponsors/fatedier).
