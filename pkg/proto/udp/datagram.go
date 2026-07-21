@@ -42,29 +42,40 @@ import (
 const dgramFrameVersion = 0xF1
 
 // dgramFrameBudget caps the whole encoded frame. quic-go's SendDatagram
-// size check uses the current MTU estimate WITHOUT accounting for packet
-// headers, AEAD overhead, or frames already packed into the pending
-// packet: frames in that gray zone are accepted and then silently dropped
-// at packing time — a deterministic blackhole for those sizes. The budget
-// therefore stays 100 bytes under the packet size QUIC is known to use
-// (~28 bytes short-header+AEAD+frame overhead, the rest headroom for
-// co-packed ACK/control frames), so a frame that passes here fits even
-// when discovery has just reset; anything larger — rejected here or via
-// DatagramTooLargeError — falls back to the reliable stream.
+// rejects a frame larger than min(peer MaxDatagramFrameSize, currentMTUEstimate)
+// with a DatagramTooLargeError (mapped to ErrDatagramTooLarge -> reliable-stream
+// fallback). The residual risk is a narrow accept-then-drop race: SendDatagram
+// accepts against the current estimate, the estimate then drops before packing
+// (path migration / PMTUD reset) and the frame is silently lost; for tunneled
+// DTLS that is recovered by DTLS retransmit, so non-fatal. The budget stays
+// under the packet size QUIC is known to use to keep that race rare; anything
+// that still does not fit — rejected here or via DatagramTooLargeError — falls
+// back to the reliable stream.
+//
+// The reserve covers the real per-packet overhead of a datagram-only QUIC
+// packet: ~1 (first byte) + 8 (DCID) + 4 (pkt#) + 1 (DATAGRAM type) + 2 (length)
+// + 16 (AEAD tag) ~= 32 bytes, plus a small margin for a co-packed ACK. The old
+// 100-byte reserve carried ~70 bytes of pure headroom and left full-size IPv6
+// DTLS records (1280 IPv6-min + 38 DTLS + ~33 frp header ~= 1351 bytes) above
+// the budget, forcing them onto the reliable stream. At initialPacketSize 1420
+// (wire 1448 <= the measured 1476 CN<->VPS path MTU), reserve 45 -> budget 1375:
+// IPv6's 1351 rides the datagram path with ~24 bytes to spare, and the on-wire
+// QUIC packet (1351 + ~32 overhead ~= 1383) still fits the 1420 initial packet
+// size with ~37 bytes of margin.
 //
 // The default matches quic-go's 1280-byte default initial packet size.
 // When transport.quic.initialPacketSize is configured (see
 // pkg/config/v1.QUICOptions), SetDatagramBudgetForInitialPacketSize
 // raises the budget to match. Keep tunnel-side MTUs sized so encoded
 // frames (payload + 38 DTLS + ~33 frame header) stay under the budget.
-var dgramFrameBudget = 1280 - 100
+var dgramFrameBudget = 1280 - 45
 
 // SetDatagramBudgetForInitialPacketSize derives the datagram frame budget
 // from the configured QUIC initial packet size. Call once at startup,
 // before any QUIC connection is established; size 0 keeps the default.
 func SetDatagramBudgetForInitialPacketSize(size int) {
 	if size > 0 {
-		dgramFrameBudget = size - 100
+		dgramFrameBudget = size - 45
 	}
 }
 
