@@ -655,3 +655,26 @@ func TestPathRateCeilingHold(t *testing.T) {
 	report(270, 270)
 	require.Greater(t, r.status().capBps, ceil)
 }
+
+func TestPathRateCutsBelowInflatedCap(t *testing.T) {
+	// a cap probed far above the line (2 MB/s on a ~1 MB/s line): loss at
+	// a rate near the line's must still cut
+	var r pathRate
+	srtt := 50 * time.Millisecond
+	now := time.Now().UnixNano()
+	ms := int64(time.Millisecond)
+	r.capBps = 2_000_000
+	r.peak, r.peakAt = 1_000_000, now
+	var tx, rx uint32
+	var txB uint64
+	report := func(sent, got uint32) {
+		tx += sent
+		rx += got
+		txB += uint64(sent) * 1000
+		now += 300 * ms
+		r.onFeedback(now, tx, txB, rx, now, srtt)
+	}
+	report(270, 270)
+	report(270, 254) // 900 kB/s sent, 6% lost
+	require.Less(t, r.status().capBps, 900_000.0)
+}

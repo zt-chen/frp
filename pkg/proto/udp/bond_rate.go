@@ -80,6 +80,12 @@ const (
 	bondCeilShare = 0.99
 	bondCeilHold  = 8 * time.Second
 	bondCeilPress = 0.9 // sent/cap at the cut for it to set a ceiling
+	// Loss on light traffic (below this share of the path's recent peak
+	// delivery, and well below its cap) is not taken as congestion. Light
+	// is measured against the peak, not only the cap: a cap probed far
+	// above the line's rate must not shield a path that loses 6% at a
+	// rate it can barely carry.
+	bondLightShare = 0.5
 )
 
 type pathRate struct {
@@ -234,7 +240,7 @@ func (r *pathRate) onFeedback(sentAt int64, txPkts uint32, txBytes uint64, rx ui
 	settle := int64(srtt + bondRateWindow) // a cut shows in the feedback only after this
 	switch {
 	case loss > bondLossCut && now-r.lastCut > settle &&
-		(r.capBps == 0 || sentRate > 0.8*r.capBps || loss > bondLossHeavy):
+		(r.capBps == 0 || sentRate > 0.8*r.capBps || sentRate > bondLightShare*r.peak || loss > bondLossHeavy):
 		prevCap := r.capBps
 		c := max(deliv*bondCutFactor, bondCutFloorShare*r.peak, bondMinCap)
 		if r.capBps == 0 || c < r.capBps {
