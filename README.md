@@ -26,7 +26,7 @@ proxy — stock peers keep working (they just stay on the stream path).
 | **`transport.quic.congestion = "bbr"`** — BBRv1 sender (ported from apernet/hysteria) selected per endpoint; the vendored quic-go fork adds a batched ack/loss event hook (`SendAlgorithmEx`) for its bandwidth sampler | **Connection aging**: cubic on a mostly-idle connection ratchets its cwnd down — sparse loss events cut multiplicatively while application-limited idle never regrows (qlog-observed 3.7 MB → 647 KB in 60 min, throughput −2× per 1.5 h) | netns (150 ms, 1 % loss): **BBR 44 M steady vs cubic 1 M**. Live: throughput at conn-age 100 min *better than fresh* (45.5 M vs 28.8 baseline) where cubic had decayed to 16–23 M |
 | **`transport.quic.brutalBandwidthMbps`** — fixed-rate Brutal sender (also from hysteria), paces at the configured rate regardless of loss | Paths where loss is pure policing/noise and any loss-reacting CC underuses the line | Kept available but **off by default**: on this path the evening loss is congestion-type, and a right-sized Brutal lost to adaptive CC (32 vs 43 M). Use only with a known, stable line rate |
 | **`QLOGDIR` env** — per-connection qlog traces (cwnd/RTT/loss/MTU time series), no-op when unset | QUIC internals are invisible to kernel tools; the aging diagnosis needed cwnd over time | This is how the cubic ratchet was found |
-| **`transport.quic.bond`** — multipath bonding of the datagram lane: frpc joins extra QUIC connections (other uplinks) to its session; datagrams use all live paths, the receiver restores order; runtime switch `frpc bond on\|off` | One tunneled flow is capped by one uplink, and an uplink failure takes the tunnel down until re-login | Two emulated 20 Mbit/s lines (15/45 ms): **37/36 Mbit/s (vs 18.5 single), 0 reordered packets delivered**; primary cut mid-stream → traffic continues on the other line within ~0.25 s; login falls back to a bond path when the primary is unreachable |
+| **`transport.quic.bond`** — multipath bonding of the datagram lane: frpc joins extra QUIC connections (other uplinks) to its session; datagrams use all live paths, the receiver restores order; runtime switch `frpc bond on\|off` | One tunneled flow is capped by one uplink, and an uplink failure takes the tunnel down until re-login | Two emulated 20 Mbit/s lines (15/45 ms): **37/36 Mbit/s (vs 18.5 single), 0 reordered packets delivered**; primary cut mid-stream → traffic continues on the other line within ~0.25 s, session re-logged over the other line 3.2 s after the cut (longest traffic gap 0.9 s); login falls back to a bond path when the primary is unreachable |
 
 The quic-go changes live in `third_party/quic-go` (vendored v0.55.0 via a
 `go.mod` replace): `Config.InitialPacketSize` interplay fixes,
@@ -65,6 +65,7 @@ transport.protocol = "quic"
 transport.quic.bond.paths = ["vps.example.org:711"]   # extra path(s), e.g. routed via uplink 2
 #transport.quic.bond.enable = true             # startup state of the runtime switch
 #transport.quic.bond.reorderTimeoutMs = 0      # 0 = adaptive (fallback only, see below)
+#transport.quic.bond.failoverTimeoutSeconds = 3 # dead-primary failover; -1 = wait for maxIdleTimeout
 webServer.addr = "127.0.0.1"                   # for `frpc bond` / GET,PUT /api/bond
 webServer.port = 7400
 ```
@@ -95,10 +96,18 @@ How it works (details in `pkg/proto/udp/bond.go`):
 - If the primary address is unreachable at login, frpc logs in over the
   first reachable bond path, and keeps retrying the others as bond paths.
 
-Limits: the primary connection's death still re-logs the session in (after
-`transport.quic.maxIdleTimeout`, default 30 s; bonded datagrams keep flowing
-over the other paths until then), and the bonded flow sees the slower
-path's latency.
+- Primary failover: when nothing arrives on the primary connection for
+  `failoverTimeoutSeconds` (default 3) while a bond path is alive, frpc
+  closes it and logs in again at once; addresses that failed in the last
+  2 min are tried last, so the new session lands on a live uplink and the
+  dead one keeps being retried as a bond path. frps closes a replaced
+  session's QUIC connection outright, so the new login doesn't wait for
+  the old, dead one to time out. Bonded datagrams keep flowing over the
+  live path during detection; the re-login itself restarts the proxies
+  (measured: 0.9 s without traffic).
+
+Limits: a primary failure still costs one re-login (streams such as tcp
+proxies reconnect), and the bonded flow sees the slower path's latency.
 
 Sizing rule of thumb: the relayed UDP payload + 38 (DTLS overhead, if any)
 + ~33 (frame header) must stay under `initialPacketSize − 100`, and

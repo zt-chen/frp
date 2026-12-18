@@ -101,6 +101,43 @@ func quicServerAddrs(cfg *v1.ClientCommonConfig) []string {
 	return addrs
 }
 
+// Server addresses that recently failed (dial error, or the bond saw the
+// primary path die). Login tries the others first for quicAddrAvoidFor.
+var (
+	quicAddrFailedMu sync.Mutex
+	quicAddrFailed   = map[string]time.Time{}
+)
+
+const quicAddrAvoidFor = 2 * time.Minute
+
+func markQUICAddrFailed(addr string) {
+	quicAddrFailedMu.Lock()
+	quicAddrFailed[addr] = time.Now()
+	quicAddrFailedMu.Unlock()
+}
+
+func clearQUICAddrFailed(addr string) {
+	quicAddrFailedMu.Lock()
+	delete(quicAddrFailed, addr)
+	quicAddrFailedMu.Unlock()
+}
+
+// orderQUICAddrs moves addresses that failed recently to the end, keeping
+// the configured order otherwise.
+func orderQUICAddrs(addrs []string) []string {
+	quicAddrFailedMu.Lock()
+	defer quicAddrFailedMu.Unlock()
+	var good, bad []string
+	for _, a := range addrs {
+		if t, ok := quicAddrFailed[a]; ok && time.Since(t) < quicAddrAvoidFor {
+			bad = append(bad, a)
+		} else {
+			good = append(good, a)
+		}
+	}
+	return append(good, bad...)
+}
+
 // dialQUIC opens a QUIC connection to frps at addr with the configured
 // transport options.
 func dialQUIC(ctx context.Context, cfg *v1.ClientCommonConfig, addr string) (*quic.Conn, error) {
@@ -177,20 +214,22 @@ func (c *defaultConnectorImpl) Open() error {
 	if strings.EqualFold(c.cfg.Transport.Protocol, "quic") {
 		// With bond paths configured, any of them can carry the session
 		// when the primary address is unreachable (e.g. its uplink is down).
-		addrs := quicServerAddrs(c.cfg)
+		addrs := orderQUICAddrs(quicServerAddrs(c.cfg))
 		var err error
 		for i, addr := range addrs {
 			var conn *quic.Conn
 			conn, err = dialQUIC(c.ctx, c.cfg, addr)
 			if err == nil {
-				if i > 0 {
-					xl.Warnf("primary server address unreachable, logging in over bond path %s", addr)
+				clearQUICAddrFailed(addr)
+				if primary := quicServerAddrs(c.cfg)[0]; addr != primary {
+					xl.Warnf("primary server address %s unreachable or recently failed, logging in over bond path %s (attempt %d)", primary, addr, i+1)
 				}
 				c.quicConn = conn
 				c.dialedAddr = addr
 				return nil
 			}
 			if len(addrs) > 1 {
+				markQUICAddrFailed(addr)
 				xl.Warnf("dial quic %s: %v", addr, err)
 			}
 		}

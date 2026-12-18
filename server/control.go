@@ -31,6 +31,7 @@ import (
 	"github.com/fatedier/frp/pkg/msg"
 	plugin "github.com/fatedier/frp/pkg/plugin/server"
 	"github.com/fatedier/frp/pkg/transport"
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/util"
 	"github.com/fatedier/frp/pkg/util/wait"
 	"github.com/fatedier/frp/pkg/util/xlog"
@@ -196,6 +197,15 @@ func (ctl *Control) Replaced(newCtl *Control) {
 	xl.Infof("replaced by client [%s]", newCtl.runID)
 	ctl.runID = ""
 	ctl.sessionCtx.Conn.Close()
+	// Over QUIC, closing the control stream only ends our send side: on a
+	// dead connection (client failed over to another uplink) the reader
+	// would hang until the idle timeout and hold up the new login. Close
+	// the old connection itself when the new session uses another one.
+	if oldQC, ok := netpkg.QuicConnFrom(ctl.sessionCtx.Conn); ok {
+		if newQC, ok := netpkg.QuicConnFrom(newCtl.sessionCtx.Conn); !ok || newQC != oldQC {
+			_ = oldQC.CloseWithError(0, "session replaced")
+		}
+	}
 }
 
 func (ctl *Control) RegisterWorkConn(conn *proxy.WorkConn) error {

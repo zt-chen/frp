@@ -72,6 +72,33 @@ func (svr *Service) startBond(sessionCtx *SessionContext) {
 			go svr.bondPathLoop(b, sessionCtx, addr)
 		}
 	}
+	if t := svr.common.Transport.QUIC.Bond.FailoverTimeoutSeconds; t > 0 {
+		go svr.watchBondPrimary(b, primary, dialed, time.Duration(t)*time.Second)
+	}
+}
+
+// watchBondPrimary drops a dead primary connection as soon as the bond
+// shows it silent while another path is alive: the control then closes and
+// the session logs in again at once, over a live address (the dead one is
+// tried last), instead of hanging until the QUIC idle timeout.
+func (svr *Service) watchBondPrimary(b *protoudp.Bond, primary *quic.Conn, addr string, after time.Duration) {
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-b.Done():
+			return
+		case <-t.C:
+		}
+		if b.PrimaryFailed(after) {
+			xlog.FromContextSafe(svr.ctx).Warnf("quic bond: primary path %s silent for %s while another path is alive, failing over", addr, after)
+			if addr != "" {
+				markQUICAddrFailed(addr)
+			}
+			_ = primary.CloseWithError(0, "primary path dead, failing over")
+			return
+		}
+	}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) {
@@ -115,6 +142,7 @@ func (svr *Service) bondPathLoop(b *protoudp.Bond, sessionCtx *SessionContext, a
 			backoff = min(backoff*2, bondRetryMax)
 			continue
 		}
+		clearQUICAddrFailed(addr)
 		xl.Infof("quic bond path %s joined", addr)
 		backoff = bondRetryMin
 		select {

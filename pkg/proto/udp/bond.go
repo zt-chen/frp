@@ -143,6 +143,7 @@ type bondPath struct {
 	qc      *quic.Conn
 	label   string
 	primary bool
+	addedAt time.Time
 
 	srtt atomic.Int64 // ns, refreshed by the ping loop
 
@@ -200,7 +201,7 @@ func ExistingBond(primary *quic.Conn) *Bond {
 }
 
 func (b *Bond) newPath(qc *quic.Conn, label string, primary bool) *bondPath {
-	p := &bondPath{bond: b, qc: qc, label: label, primary: primary}
+	p := &bondPath{bond: b, qc: qc, label: label, primary: primary, addedAt: time.Now()}
 	p.srtt.Store(int64(qc.ConnectionStats().SmoothedRTT))
 	return p
 }
@@ -238,6 +239,28 @@ func (b *Bond) removePath(p *bondPath) {
 	b.paths = slices.DeleteFunc(b.paths, func(x *bondPath) bool { return x == p })
 	b.pathsMu.Unlock()
 	b.rx.forgetPath(p)
+}
+
+// PrimaryFailed reports that nothing has arrived on the primary path for
+// longer than after, while another path has been joined for that long and
+// is alive. The client uses it to move its session off a dead uplink
+// without waiting for the QUIC idle timeout.
+func (b *Bond) PrimaryFailed(after time.Duration) bool {
+	now := time.Now()
+	if b.primary == nil || !b.primary.connAlive() {
+		return false
+	}
+	if now.UnixNano()-b.primary.lastRx.Load() <= int64(after) {
+		return false
+	}
+	b.pathsMu.RLock()
+	defer b.pathsMu.RUnlock()
+	for _, p := range b.paths {
+		if !p.primary && p.rxAlive(now.UnixNano()) && now.Sub(p.addedAt) > after {
+			return true
+		}
+	}
+	return false
 }
 
 // Close tears the bond down and closes every non-primary path.

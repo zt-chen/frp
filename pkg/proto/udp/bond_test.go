@@ -416,3 +416,22 @@ func TestBondServerToClientDirection(t *testing.T) {
 	require.Greater(t, rate, 26.0)
 	require.LessOrEqual(t, inversions(seqs), int(cst.Late))
 }
+
+func TestBondPrimaryFailedDetection(t *testing.T) {
+	bp := newBondPair(t, true, true, [3]float64{10, 0, 0}, [3]float64{30, 0, 0})
+	waitBonding(t, bp.client, 2)
+	time.Sleep(time.Second)
+	require.False(t, bp.client.PrimaryFailed(time.Second), "healthy primary")
+
+	// a dead secondary must never trigger it
+	bp.lines[1].cut.Store(true)
+	time.Sleep(2500 * time.Millisecond)
+	require.False(t, bp.client.PrimaryFailed(time.Second), "only the secondary is dead")
+	bp.lines[1].cut.Store(false)
+	time.Sleep(time.Second)
+
+	bp.lines[0].cut.Store(true)
+	t0 := time.Now()
+	require.Eventually(t, func() bool { return bp.client.PrimaryFailed(time.Second) }, 3*time.Second, 20*time.Millisecond)
+	t.Logf("primary failure detected %.0f ms after the cut (threshold 1 s)", time.Since(t0).Seconds()*1000)
+}

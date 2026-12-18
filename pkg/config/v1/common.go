@@ -106,6 +106,12 @@ type QUICBondOptions struct {
 	// are normally given up much sooner, as soon as every path has
 	// delivered something sent after them.
 	ReorderTimeoutMs int `json:"reorderTimeoutMs,omitempty"`
+	// FailoverTimeoutSeconds (frpc only): when nothing has arrived on the
+	// primary connection for this long while a bond path is alive, frpc
+	// drops the primary and logs in again at once, trying live addresses
+	// first, instead of waiting for transport.quic.maxIdleTimeout. Default
+	// 3; -1 disables (wait for the idle timeout).
+	FailoverTimeoutSeconds int `json:"failoverTimeoutSeconds,omitempty"`
 }
 
 func (c *QUICOptions) Complete() {
@@ -115,6 +121,7 @@ func (c *QUICOptions) Complete() {
 	if c.Bond.Enable == nil {
 		c.Bond.Enable = lo.ToPtr(true)
 	}
+	c.Bond.FailoverTimeoutSeconds = util.EmptyOr(c.Bond.FailoverTimeoutSeconds, 3)
 }
 
 type WebServerConfig struct {
