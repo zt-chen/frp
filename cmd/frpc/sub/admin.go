@@ -16,6 +16,7 @@ package sub
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/rodaine/table"
 	"github.com/spf13/cobra"
 
+	frpclient "github.com/fatedier/frp/client"
 	"github.com/fatedier/frp/pkg/config"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	clientsdk "github.com/fatedier/frp/pkg/sdk/client"
@@ -41,6 +43,22 @@ func init() {
 		{"status", "Overview of all proxies status", StatusHandler},
 		{"stop", "Stop the running frpc", StopHandler},
 	}
+	bondCmd := NewAdminCommand("bond [on|off]", "Show or switch quic datagram bonding (transport.quic.bond)", nil)
+	bondCmd.Args = cobra.MaximumNArgs(1)
+	bondCmd.Flags().DurationVar(&adminAPITimeout, "api-timeout", adminAPITimeout, "Timeout for admin API calls")
+	bondRun := bondCmd.Run
+	bondCmd.Run = func(cmd *cobra.Command, args []string) {
+		bondArg = ""
+		if len(args) == 1 {
+			if args[0] != "on" && args[0] != "off" {
+				fmt.Println("usage: frpc bond [on|off]")
+				os.Exit(1)
+			}
+			bondArg = args[0]
+		}
+		bondRun(cmd, args)
+	}
+	rootCmd.AddCommand(bondCmd)
 
 	for _, cmdConfig := range commands {
 		cmd := NewAdminCommand(cmdConfig.name, cmdConfig.description, cmdConfig.handler)
@@ -64,6 +82,9 @@ func NewAdminCommand(name, short string, handler func(*v1.ClientCommonConfig) er
 				os.Exit(1)
 			}
 
+			if handler == nil {
+				handler = BondHandler
+			}
 			if err := handler(cfg); err != nil {
 				fmt.Println(err)
 				os.Exit(1)
@@ -121,5 +142,47 @@ func StopHandler(clientCfg *v1.ClientCommonConfig) error {
 		return err
 	}
 	fmt.Println("stop success")
+	return nil
+}
+
+var bondArg string
+
+// BondHandler shows the bond state, or switches it when bondArg is on/off.
+func BondHandler(clientCfg *v1.ClientCommonConfig) error {
+	client := clientsdk.New(clientCfg.WebServer.Addr, clientCfg.WebServer.Port)
+	client.SetAuth(clientCfg.WebServer.User, clientCfg.WebServer.Password)
+	ctx, cancel := context.WithTimeout(context.Background(), adminAPITimeout)
+	defer cancel()
+	var (
+		raw string
+		err error
+	)
+	if bondArg == "" {
+		raw, err = client.GetBond(ctx)
+	} else {
+		raw, err = client.SetBond(ctx, bondArg == "on")
+	}
+	if err != nil {
+		return err
+	}
+	var st frpclient.BondAPIResp
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return fmt.Errorf("unexpected response: %s", strings.TrimSpace(raw))
+	}
+	onoff := map[bool]string{true: "on", false: "off"}
+	fmt.Printf("bonding switch: %s (configured: %v)\n", onoff[st.Enabled], st.Configured)
+	if st.Session == nil {
+		fmt.Println("no bonded session")
+		return nil
+	}
+	s := st.Session
+	fmt.Printf("bonding now: %v  reorder wait: %.0f ms  received: delivered %d, lost %d, late %d, timeouts %d\n\n",
+		s.Bonding, s.ReorderWaitMs, s.Delivered, s.Lost, s.Late, s.Timeouts)
+	tbl := table.New("Path", "Primary", "Tx alive", "Rx alive", "SRTT ms", "Queue", "Tx pkts", "Tx MB", "Rx pkts", "Rx MB")
+	for _, p := range s.Paths {
+		tbl.AddRow(p.Label, p.Primary, p.TxAlive, p.RxAlive, fmt.Sprintf("%.0f", p.SRTTMs), p.Queue,
+			p.TxPackets, fmt.Sprintf("%.1f", float64(p.TxBytes)/1e6), p.RxPackets, fmt.Sprintf("%.1f", float64(p.RxBytes)/1e6))
+	}
+	tbl.Print()
 	return nil
 }

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fatedier/golib/crypto"
@@ -34,6 +35,7 @@ import (
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/policy/security"
+	protoudp "github.com/fatedier/frp/pkg/proto/udp"
 	httppkg "github.com/fatedier/frp/pkg/util/http"
 	"github.com/fatedier/frp/pkg/util/log"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
@@ -113,6 +115,11 @@ type Service struct {
 	ctl *Control
 	// Uniq id got from frps, it will be attached to loginMsg.
 	runID string
+
+	// quic datagram bonding: the runtime switch, and the bond of the
+	// current session (see client/bond.go)
+	bondEnabled atomic.Bool
+	bond        atomic.Pointer[protoudp.Bond]
 
 	// Auth runtime and encryption materials
 	auth *auth.ClientAuth
@@ -210,6 +217,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		handleWorkConnCb: options.HandleWorkConnCb,
 	}
 
+	s.bondEnabled.Store(lo.FromPtrOr(options.Common.Transport.QUIC.Bond.Enable, true))
 	if webServer != nil {
 		webServer.RouteRegister(s.registerRouteHandlers)
 	}
@@ -349,6 +357,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		}
 		svr.ctl = ctl
 		svr.ctlMu.Unlock()
+		svr.startBond(sessionCtx)
 		return true, nil
 	}
 

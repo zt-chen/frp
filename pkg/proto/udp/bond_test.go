@@ -1,0 +1,418 @@
+// Copyright 2026 The frp Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package udp
+
+import (
+	"context"
+	"encoding/binary"
+	"math/rand/v2"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	quic "github.com/quic-go/quic-go"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fatedier/frp/pkg/transport"
+)
+
+// lineSim relays UDP between a QUIC client and server like one uplink:
+// fixed one-way delay, a rate limit with a bounded queue (tail drop), random
+// loss, and a switch that blackholes the line.
+type lineSim struct {
+	t       *testing.T
+	front   *net.UDPConn // the client talks to this
+	back    *net.UDPConn // connected to the server
+	client  atomic.Pointer[net.UDPAddr]
+	delay   time.Duration
+	rateBps float64
+	loss    float64
+	cut     atomic.Bool
+	closed  chan struct{}
+}
+
+type simPkt struct {
+	data []byte
+	at   time.Time
+}
+
+func newLineSim(t *testing.T, server *net.UDPAddr, delay time.Duration, mbps, loss float64) *lineSim {
+	front, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	back, err := net.DialUDP("udp", nil, server)
+	require.NoError(t, err)
+	l := &lineSim{t: t, front: front, back: back, delay: delay, rateBps: mbps * 1e6, loss: loss, closed: make(chan struct{})}
+	up := l.pipe(func(b []byte) { _, _ = l.back.Write(b) })
+	down := l.pipe(func(b []byte) {
+		if c := l.client.Load(); c != nil {
+			_, _ = l.front.WriteToUDP(b, c)
+		}
+	})
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := front.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			l.client.Store(addr)
+			up(buf[:n])
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, err := back.Read(buf)
+			if err != nil {
+				return
+			}
+			down(buf[:n])
+		}
+	}()
+	t.Cleanup(func() {
+		close(l.closed)
+		front.Close()
+		back.Close()
+	})
+	return l
+}
+
+func (l *lineSim) addr() string { return l.front.LocalAddr().String() }
+
+// pipe returns an enqueue func for one direction of the line.
+func (l *lineSim) pipe(out func([]byte)) func([]byte) {
+	ch := make(chan simPkt, 4096)
+	var mu sync.Mutex
+	var nextFree time.Time
+	go func() {
+		for {
+			select {
+			case <-l.closed:
+				return
+			case p := <-ch:
+				if d := time.Until(p.at); d > 0 {
+					time.Sleep(d)
+				}
+				out(p.data)
+			}
+		}
+	}()
+	return func(b []byte) {
+		if l.cut.Load() || (l.loss > 0 && rand.Float64() < l.loss) {
+			return
+		}
+		now := time.Now()
+		mu.Lock()
+		if nextFree.Before(now) {
+			nextFree = now
+		}
+		if l.rateBps > 0 {
+			if nextFree.Sub(now) > 60*time.Millisecond { // queue full: tail drop
+				mu.Unlock()
+				return
+			}
+			nextFree = nextFree.Add(time.Duration(float64(len(b)*8) / l.rateBps * float64(time.Second)))
+		}
+		at := nextFree.Add(l.delay)
+		mu.Unlock()
+		select {
+		case ch <- simPkt{data: append([]byte(nil), b...), at: at}:
+		default:
+		}
+	}
+}
+
+// testReorderWait, when set, fixes the reorder wait of test bonds.
+var testReorderWait time.Duration
+
+type bondPair struct {
+	client, server       *Bond
+	clientMux, serverMux *DatagramMux
+	lines                []*lineSim
+}
+
+func quicTestConfig() *quic.Config {
+	return &quic.Config{
+		EnableDatagrams:   true,
+		MaxIdleTimeout:    30 * time.Second,
+		KeepAlivePeriod:   2 * time.Second,
+		CongestionControl: "bbr",
+	}
+}
+
+// newBondPair connects a client and a server over one simulated line per
+// spec; the first line is the primary path. withServerBond=false emulates a
+// server without bonding support (it never answers bond pings).
+func newBondPair(t *testing.T, clientEnabled, withServerBond bool, specs ...[3]float64) *bondPair {
+	serverTLS, err := transport.NewServerTLSConfig("", "", "")
+	require.NoError(t, err)
+	serverTLS.NextProtos = []string{"frp-test"}
+	ln, err := quic.ListenAddr("127.0.0.1:0", serverTLS, quicTestConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	srvAddr := ln.Addr().(*net.UDPAddr)
+
+	clientTLS, err := transport.NewClientTLSConfig("", "", "", "frp")
+	require.NoError(t, err)
+	clientTLS.NextProtos = []string{"frp-test"}
+
+	bp := &bondPair{}
+	var clientConns, serverConns []*quic.Conn
+	for _, s := range specs {
+		line := newLineSim(t, srvAddr, time.Duration(s[0]*float64(time.Millisecond)), s[1], s[2])
+		bp.lines = append(bp.lines, line)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cc, err := quic.DialAddr(ctx, line.addr(), clientTLS, quicTestConfig())
+		require.NoError(t, err)
+		sc, err := ln.Accept(ctx)
+		cancel()
+		require.NoError(t, err)
+		clientConns = append(clientConns, cc)
+		serverConns = append(serverConns, sc)
+		t.Cleanup(func() {
+			_ = cc.CloseWithError(0, "")
+			_ = sc.CloseWithError(0, "")
+		})
+	}
+
+	bp.client = BondFor(clientConns[0], BondOptions{Role: BondRoleClient, Enabled: clientEnabled, ReorderTimeout: testReorderWait})
+	for i, c := range clientConns[1:] {
+		require.NoError(t, bp.client.AddPath(c, bp.lines[i+1].addr()))
+	}
+	bp.clientMux = DatagramMuxFor(clientConns[0])
+	bp.serverMux = DatagramMuxFor(serverConns[0])
+	if withServerBond {
+		bp.server = BondFor(serverConns[0], BondOptions{Role: BondRoleServer, Enabled: true, ReorderTimeout: testReorderWait})
+		for _, c := range serverConns[1:] {
+			require.NoError(t, bp.server.AddPath(c, c.RemoteAddr().String()))
+		}
+	}
+	return bp
+}
+
+// collector records the sequence numbers carried in payloads.
+type collector struct {
+	mu   sync.Mutex
+	seqs []uint64
+	at   []time.Time
+}
+
+func (c *collector) handler(_ *net.UDPAddr, payload []byte) {
+	c.mu.Lock()
+	c.seqs = append(c.seqs, binary.BigEndian.Uint64(payload))
+	c.at = append(c.at, time.Now())
+	c.mu.Unlock()
+}
+
+func (c *collector) snapshot() []uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]uint64(nil), c.seqs...)
+}
+
+func inversions(seqs []uint64) int {
+	n := 0
+	for i := 1; i < len(seqs); i++ {
+		if seqs[i] < seqs[i-1] {
+			n++
+		}
+	}
+	return n
+}
+
+var testUser = &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 4242}
+
+// blast sends packets of size bytes for d through mux, as fast as the lane
+// takes them, numbering them from *seq.
+func blast(t *testing.T, mux *DatagramMux, d time.Duration, size int, seq *uint64) {
+	payload := make([]byte, size)
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		binary.BigEndian.PutUint64(payload, *seq)
+		*seq++
+		require.NoError(t, mux.Send("p", testUser, payload))
+	}
+}
+
+func waitBonding(t *testing.T, b *Bond, paths int) {
+	require.Eventually(t, func() bool {
+		return len(b.sendCandidates()) == paths && b.effective()
+	}, 5*time.Second, 20*time.Millisecond, "bond never became active on %d paths", paths)
+}
+
+func TestBondAggregatesAndKeepsOrder(t *testing.T) {
+	// Two 20 Mbit/s lines with 15 ms vs 45 ms one-way delay.
+	bp := newBondPair(t, true, true, [3]float64{15, 20, 0}, [3]float64{45, 20, 0})
+	var got collector
+	bp.serverMux.Register("p", got.handler)
+	waitBonding(t, bp.client, 2)
+
+	var seq uint64
+	blast(t, bp.clientMux, 500*time.Millisecond, 1200, &seq) // warm up both congestion controllers
+	time.Sleep(300 * time.Millisecond)
+	start := len(got.snapshot())
+	t0 := time.Now()
+	blast(t, bp.clientMux, 3*time.Second, 1200, &seq)
+	time.Sleep(300 * time.Millisecond)
+	seqs := got.snapshot()
+	rate := float64(len(seqs)-start) * 1200 * 8 / time.Since(t0).Seconds() / 1e6
+
+	st := bp.server.Status()
+	cst := bp.client.Status()
+	t.Logf("delivered %.1f Mbit/s, received %d of %d, inversions %d, server rx: delivered %d lost %d late %d timeouts %d, wait %.0f ms",
+		rate, len(seqs), seq, inversions(seqs), st.Delivered, st.Lost, st.Late, st.Timeouts, st.ReorderWaitMs)
+	for _, p := range cst.Paths {
+		t.Logf("client path %s primary=%v srtt=%.0fms tx=%d", p.Label, p.Primary, p.SRTTMs, p.TxPackets)
+	}
+	require.Greater(t, rate, 26.0, "bonded rate should clearly exceed one 20 Mbit/s line")
+	for _, p := range cst.Paths {
+		require.Greater(t, p.TxPackets, uint64(1000), "path %s carried too little", p.Label)
+	}
+	require.LessOrEqual(t, inversions(seqs), int(st.Late), "reordering beyond late arrivals")
+	require.Less(t, float64(st.Late), 0.01*float64(len(seqs)))
+}
+
+func TestBondLossDoesNotStall(t *testing.T) {
+	// 1% random loss on both lines: gaps must be given up quickly (passed
+	// marks), not by piling up reorder timeouts.
+	bp := newBondPair(t, true, true, [3]float64{10, 0, 0.01}, [3]float64{30, 0, 0.01})
+	var got collector
+	bp.serverMux.Register("p", got.handler)
+	waitBonding(t, bp.client, 2)
+
+	payload := make([]byte, 800)
+	for i := uint64(0); i < 3000; i++ {
+		binary.BigEndian.PutUint64(payload, i)
+		require.NoError(t, bp.clientMux.Send("p", testUser, payload))
+		if i%10 == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	time.Sleep(time.Second)
+	seqs := got.snapshot()
+	st := bp.server.Status()
+	t.Logf("received %d of 3000, inversions %d, lost %d late %d timeouts %d", len(seqs), inversions(seqs), st.Lost, st.Late, st.Timeouts)
+	require.Greater(t, len(seqs), 2850)
+	require.LessOrEqual(t, inversions(seqs), int(st.Late))
+	require.Less(t, st.Timeouts, st.Lost+1, "most gaps should resolve without a timeout")
+}
+
+func TestBondFailover(t *testing.T) {
+	bp := newBondPair(t, true, true, [3]float64{10, 20, 0}, [3]float64{30, 20, 0})
+	var got collector
+	bp.serverMux.Register("p", got.handler)
+	waitBonding(t, bp.client, 2)
+
+	var seq uint64
+	blast(t, bp.clientMux, time.Second, 1000, &seq)
+	bp.lines[0].cut.Store(true) // the primary line dies
+	cutAt := seq
+	tCut := time.Now()
+	blast(t, bp.clientMux, 4*time.Second, 1000, &seq)
+	time.Sleep(500 * time.Millisecond)
+
+	got.mu.Lock()
+	var firstAfter time.Time
+	var after int
+	for i, s := range got.seqs {
+		if s >= cutAt {
+			after++
+			if firstAfter.IsZero() || got.at[i].Before(firstAfter) {
+				firstAfter = got.at[i]
+			}
+		}
+	}
+	got.mu.Unlock()
+	cst := bp.client.Status()
+	t.Logf("after cut: %d packets delivered, first %.0f ms after the cut; client paths %+v", after, firstAfter.Sub(tCut).Seconds()*1000, cst.Paths)
+	require.Greater(t, after, 3000, "traffic must continue on the surviving path")
+	// The survivor keeps carrying data the whole time; the dead path is
+	// dropped from the schedule within bondPathDeadAfter.
+	require.Eventually(t, func() bool { return len(bp.client.sendCandidates()) == 1 }, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestBondDisabledSendsPlainOnPrimary(t *testing.T) {
+	bp := newBondPair(t, false, true, [3]float64{5, 50, 0}, [3]float64{15, 50, 0})
+	var got collector
+	bp.serverMux.Register("p", got.handler)
+	time.Sleep(500 * time.Millisecond) // pings flow, but the switch is off
+
+	var seq uint64
+	blast(t, bp.clientMux, 300*time.Millisecond, 500, &seq)
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, uint64(0), bp.server.Status().Delivered, "no bonded frames while disabled")
+	// an unpaced blast may overrun quic-go's datagram receive queue: plain
+	// udp-lane loss, not the bond's business
+	require.GreaterOrEqual(t, len(got.snapshot()), int(seq)*95/100)
+	require.False(t, bp.server.effective(), "server follows the client's switch")
+	for _, p := range bp.client.Status().Paths {
+		require.Zero(t, p.TxPackets)
+	}
+
+	// flip at runtime
+	bp.client.SetEnabled(true)
+	waitBonding(t, bp.client, 2)
+	require.Eventually(t, bp.server.effective, 2*time.Second, 20*time.Millisecond)
+	before := len(got.snapshot())
+	blast(t, bp.clientMux, 300*time.Millisecond, 500, &seq)
+	time.Sleep(300 * time.Millisecond)
+	require.GreaterOrEqual(t, len(got.snapshot()), int(seq)*95/100)
+	require.Greater(t, bp.server.Status().Delivered, uint64(len(got.snapshot())-before)/2)
+}
+
+func TestBondPeerWithoutSupportGetsPlainFrames(t *testing.T) {
+	// The server side never creates a bond, like an old frps: the client
+	// must keep sending plain 0xF1 frames on the primary path.
+	bp := newBondPair(t, true, false, [3]float64{5, 50, 0}, [3]float64{15, 50, 0})
+	var got collector
+	bp.serverMux.Register("p", got.handler)
+	time.Sleep(600 * time.Millisecond)
+	require.Empty(t, bp.client.sendCandidates())
+
+	var seq uint64
+	blast(t, bp.clientMux, 300*time.Millisecond, 500, &seq)
+	time.Sleep(200 * time.Millisecond)
+	require.GreaterOrEqual(t, len(got.snapshot()), int(seq)*95/100)
+	require.Zero(t, inversions(got.snapshot()))
+}
+
+func TestBondServerToClientDirectionFixedWait(t *testing.T) {
+	testReorderWait = 300 * time.Millisecond
+	defer func() { testReorderWait = 0 }()
+	TestBondServerToClientDirection(t)
+}
+
+func TestBondServerToClientDirection(t *testing.T) {
+	bp := newBondPair(t, true, true, [3]float64{15, 20, 0}, [3]float64{40, 20, 0})
+	var got collector
+	bp.clientMux.Register("p", got.handler)
+	waitBonding(t, bp.server, 2)
+
+	var seq uint64
+	blast(t, bp.serverMux, 500*time.Millisecond, 1200, &seq)
+	time.Sleep(300 * time.Millisecond)
+	start := len(got.snapshot())
+	t0 := time.Now()
+	blast(t, bp.serverMux, 3*time.Second, 1200, &seq)
+	time.Sleep(300 * time.Millisecond)
+	seqs := got.snapshot()
+	rate := float64(len(seqs)-start) * 1200 * 8 / time.Since(t0).Seconds() / 1e6
+	cst := bp.client.Status()
+	t.Logf("server->client %.1f Mbit/s, inversions %d, late %d lost %d timeouts %d wait %.0fms", rate, inversions(seqs), cst.Late, cst.Lost, cst.Timeouts, cst.ReorderWaitMs)
+	require.Greater(t, rate, 26.0)
+	require.LessOrEqual(t, inversions(seqs), int(cst.Late))
+}

@@ -40,10 +40,12 @@ func TestV1MessageTypeIDsAreStable(t *testing.T) {
 	require.Equal(t, byte('m'), TypeNatHoleResp)
 	require.Equal(t, byte('5'), TypeNatHoleSid)
 	require.Equal(t, byte('6'), TypeNatHoleReport)
+	require.Equal(t, byte('b'), TypeNewBondPath)
+	require.Equal(t, byte('7'), TypeNewBondPathResp)
 }
 
 func TestMessageTypeMapIsCompleteAndUnique(t *testing.T) {
-	require.Len(t, msgTypeMap, 18)
+	require.Len(t, msgTypeMap, 20)
 
 	msgTypes := make(map[reflect.Type]struct{}, len(msgTypeMap))
 

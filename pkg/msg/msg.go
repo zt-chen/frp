@@ -38,6 +38,8 @@ const (
 	TypeNatHoleResp        byte = 'm'
 	TypeNatHoleSid         byte = '5'
 	TypeNatHoleReport      byte = '6'
+	TypeNewBondPath        byte = 'b'
+	TypeNewBondPathResp    byte = '7'
 )
 
 var msgTypeMap = map[byte]any{
@@ -59,6 +61,8 @@ var msgTypeMap = map[byte]any{
 	TypeNatHoleResp:        NatHoleResp{},
 	TypeNatHoleSid:         NatHoleSid{},
 	TypeNatHoleReport:      NatHoleReport{},
+	TypeNewBondPath:        NewBondPath{},
+	TypeNewBondPathResp:    NewBondPathResp{},
 }
 
 var TypeNameNatHoleResp = reflect.TypeFor[NatHoleResp]().Name()
@@ -152,6 +156,19 @@ type NewWorkConn struct {
 	RunID        string `json:"run_id,omitempty"`
 	PrivilegeKey string `json:"privilege_key,omitempty"`
 	Timestamp    int64  `json:"timestamp,omitempty"`
+}
+
+// NewBondPath is the first message on an extra QUIC connection that joins
+// the datagram bond of the client session RunID (see
+// v1.QUICBondOptions). Authenticated like NewWorkConn.
+type NewBondPath struct {
+	RunID        string `json:"run_id,omitempty"`
+	PrivilegeKey string `json:"privilege_key,omitempty"`
+	Timestamp    int64  `json:"timestamp,omitempty"`
+}
+
+type NewBondPathResp struct {
+	Error string `json:"error,omitempty"`
 }
 
 type ReqWorkConn struct{}

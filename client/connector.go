@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,9 +32,9 @@ import (
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
+	protoudp "github.com/fatedier/frp/pkg/proto/udp"
 	"github.com/fatedier/frp/pkg/proto/wire"
 	"github.com/fatedier/frp/pkg/transport"
-	protoudp "github.com/fatedier/frp/pkg/proto/udp"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
@@ -85,7 +86,77 @@ type defaultConnectorImpl struct {
 
 	muxSession *fmux.Session
 	quicConn   *quic.Conn
+	dialedAddr string
 	closeOnce  sync.Once
+}
+
+// quicServerAddrs is the primary frps address followed by the bond paths.
+func quicServerAddrs(cfg *v1.ClientCommonConfig) []string {
+	addrs := []string{net.JoinHostPort(cfg.ServerAddr, strconv.Itoa(cfg.ServerPort))}
+	for _, a := range cfg.Transport.QUIC.Bond.Paths {
+		if !slices.Contains(addrs, a) {
+			addrs = append(addrs, a)
+		}
+	}
+	return addrs
+}
+
+// dialQUIC opens a QUIC connection to frps at addr with the configured
+// transport options.
+func dialQUIC(ctx context.Context, cfg *v1.ClientCommonConfig, addr string) (*quic.Conn, error) {
+	xl := xlog.FromContextSafe(ctx)
+	var tlsConfig *tls.Config
+	var err error
+	sn := cfg.Transport.TLS.ServerName
+	if sn == "" {
+		sn = cfg.ServerAddr
+	}
+	if lo.FromPtr(cfg.Transport.TLS.Enable) {
+		tlsConfig, err = transport.NewClientTLSConfig(
+			cfg.Transport.TLS.CertFile,
+			cfg.Transport.TLS.KeyFile,
+			cfg.Transport.TLS.TrustedCaFile,
+			sn)
+	} else {
+		tlsConfig, err = transport.NewClientTLSConfig("", "", "", sn)
+	}
+	if err != nil {
+		xl.Warnf("fail to build tls configuration, err: %v", err)
+		return nil, err
+	}
+	tlsConfig.NextProtos = []string{"frp"}
+
+	initialPacketSize := protoudp.ClampQUICInitialPacketSize(cfg.Transport.QUIC.InitialPacketSize)
+	protoudp.SetDatagramBudgetForInitialPacketSize(int(initialPacketSize))
+	return quic.DialAddr(ctx, addr, tlsConfig, &quic.Config{
+		MaxIdleTimeout:     time.Duration(cfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
+		MaxIncomingStreams: int64(cfg.Transport.QUIC.MaxIncomingStreams),
+		KeepAlivePeriod:    time.Duration(cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
+		EnableDatagrams:    true, // for udp proxies with quicDatagrams (RFC 9221)
+		// Keeps datagram capacity stable across the DPLPMTUD reset
+		// on every NAT-rebind path migration; see QUICOptions.
+		InitialPacketSize: initialPacketSize,
+		// Fixed-rate Brutal sender when configured; see QUICOptions.
+		BrutalBandwidth: protoudp.BrutalBandwidthBytes(cfg.Transport.QUIC.BrutalBandwidthMbps),
+		// "bbr" or ""/cubic; see QUICOptions.Congestion.
+		CongestionControl: cfg.Transport.QUIC.Congestion,
+		// No-op unless the QLOGDIR env var is set; then writes
+		// per-connection qlog traces there (cwnd/rtt/loss/mtu
+		// time series) for diagnosing connection degradation.
+		Tracer: qlog.DefaultConnectionTracer,
+	})
+}
+
+// DialedAddr is the server address the QUIC connection went to ("" when
+// not over QUIC).
+func (c *defaultConnectorImpl) DialedAddr() string { return c.dialedAddr }
+
+// DialedAddr passes the wrapped connector's DialedAddr through.
+func (c *messageConnector) DialedAddr() string {
+	if d, ok := c.connector.(interface{ DialedAddr() string }); ok {
+		return d.DialedAddr()
+	}
+	return ""
 }
 
 func NewConnector(ctx context.Context, cfg *v1.ClientCommonConfig) Connector {
@@ -104,54 +175,26 @@ func (c *defaultConnectorImpl) Open() error {
 
 	// special for quic
 	if strings.EqualFold(c.cfg.Transport.Protocol, "quic") {
-		var tlsConfig *tls.Config
+		// With bond paths configured, any of them can carry the session
+		// when the primary address is unreachable (e.g. its uplink is down).
+		addrs := quicServerAddrs(c.cfg)
 		var err error
-		sn := c.cfg.Transport.TLS.ServerName
-		if sn == "" {
-			sn = c.cfg.ServerAddr
+		for i, addr := range addrs {
+			var conn *quic.Conn
+			conn, err = dialQUIC(c.ctx, c.cfg, addr)
+			if err == nil {
+				if i > 0 {
+					xl.Warnf("primary server address unreachable, logging in over bond path %s", addr)
+				}
+				c.quicConn = conn
+				c.dialedAddr = addr
+				return nil
+			}
+			if len(addrs) > 1 {
+				xl.Warnf("dial quic %s: %v", addr, err)
+			}
 		}
-		if lo.FromPtr(c.cfg.Transport.TLS.Enable) {
-			tlsConfig, err = transport.NewClientTLSConfig(
-				c.cfg.Transport.TLS.CertFile,
-				c.cfg.Transport.TLS.KeyFile,
-				c.cfg.Transport.TLS.TrustedCaFile,
-				sn)
-		} else {
-			tlsConfig, err = transport.NewClientTLSConfig("", "", "", sn)
-		}
-		if err != nil {
-			xl.Warnf("fail to build tls configuration, err: %v", err)
-			return err
-		}
-		tlsConfig.NextProtos = []string{"frp"}
-
-		initialPacketSize := protoudp.ClampQUICInitialPacketSize(c.cfg.Transport.QUIC.InitialPacketSize)
-		protoudp.SetDatagramBudgetForInitialPacketSize(int(initialPacketSize))
-		conn, err := quic.DialAddr(
-			c.ctx,
-			net.JoinHostPort(c.cfg.ServerAddr, strconv.Itoa(c.cfg.ServerPort)),
-			tlsConfig, &quic.Config{
-				MaxIdleTimeout:     time.Duration(c.cfg.Transport.QUIC.MaxIdleTimeout) * time.Second,
-				MaxIncomingStreams: int64(c.cfg.Transport.QUIC.MaxIncomingStreams),
-				KeepAlivePeriod:    time.Duration(c.cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
-				EnableDatagrams:    true, // for udp proxies with quicDatagrams (RFC 9221)
-				// Keeps datagram capacity stable across the DPLPMTUD reset
-				// on every NAT-rebind path migration; see QUICOptions.
-				InitialPacketSize: initialPacketSize,
-				// Fixed-rate Brutal sender when configured; see QUICOptions.
-				BrutalBandwidth: protoudp.BrutalBandwidthBytes(c.cfg.Transport.QUIC.BrutalBandwidthMbps),
-				// "bbr" or ""/cubic; see QUICOptions.Congestion.
-				CongestionControl: c.cfg.Transport.QUIC.Congestion,
-				// No-op unless the QLOGDIR env var is set; then writes
-				// per-connection qlog traces there (cwnd/rtt/loss/mtu
-				// time series) for diagnosing connection degradation.
-				Tracer: qlog.DefaultConnectionTracer,
-			})
-		if err != nil {
-			return err
-		}
-		c.quicConn = conn
-		return nil
+		return err
 	}
 
 	if !lo.FromPtr(c.cfg.Transport.TCPMux) {

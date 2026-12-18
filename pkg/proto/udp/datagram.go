@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	quic "github.com/quic-go/quic-go"
 )
@@ -112,6 +113,9 @@ type DatagramMux struct {
 
 	mu       sync.RWMutex
 	handlers map[string]dgramHandler
+
+	// non-nil while the connection is the primary path of a bond
+	bond atomic.Pointer[Bond]
 }
 
 var (
@@ -149,16 +153,33 @@ func (m *DatagramMux) receiveLoop() {
 		if err != nil {
 			return
 		}
-		name, addr, payload, err := decodeDgramFrame(data)
-		if err != nil {
+		if len(data) == 0 {
 			continue
 		}
-		m.mu.RLock()
-		h := m.handlers[name]
-		m.mu.RUnlock()
-		if h != nil {
-			h(addr, payload)
+		if data[0] == dgramFrameVersion {
+			m.dispatch(data)
+			continue
 		}
+		// bond frames (data/ping) on the primary path
+		if b := m.bond.Load(); b != nil {
+			if p := b.primary; p != nil {
+				b.handle(p, data)
+			}
+		}
+	}
+}
+
+// dispatch hands one 0xF1 frame to its proxy's handler.
+func (m *DatagramMux) dispatch(data []byte) {
+	name, addr, payload, err := decodeDgramFrame(data)
+	if err != nil {
+		return
+	}
+	m.mu.RLock()
+	h := m.handlers[name]
+	m.mu.RUnlock()
+	if h != nil {
+		h(addr, payload)
 	}
 }
 
@@ -180,6 +201,11 @@ func (m *DatagramMux) Unregister(name string) {
 // ErrDatagramTooLarge when it doesn't fit the connection's current datagram
 // budget (caller falls back to the stream).
 func (m *DatagramMux) Send(name string, remoteAddr *net.UDPAddr, payload []byte) error {
+	if b := m.bond.Load(); b != nil {
+		if handled, err := b.trySend(name, remoteAddr, payload); handled {
+			return err
+		}
+	}
 	frame, err := encodeDgramFrame(name, remoteAddr, payload)
 	if err != nil {
 		return err
@@ -196,6 +222,12 @@ func (m *DatagramMux) Send(name string, remoteAddr *net.UDPAddr, payload []byte)
 }
 
 func encodeDgramFrame(name string, remoteAddr *net.UDPAddr, payload []byte) ([]byte, error) {
+	return buildDgramFrame(0, name, remoteAddr, payload)
+}
+
+// buildDgramFrame encodes a 0xF1 frame after headroom bytes reserved for an
+// outer header (the bond's 0xF2 header); the budget covers the whole frame.
+func buildDgramFrame(headroom int, name string, remoteAddr *net.UDPAddr, payload []byte) ([]byte, error) {
 	if remoteAddr == nil {
 		return nil, errors.New("udp datagram without remote address")
 	}
@@ -206,11 +238,11 @@ func encodeDgramFrame(name string, remoteAddr *net.UDPAddr, payload []byte) ([]b
 	// Enforce the budget before building the frame: MTU-sized payloads
 	// commonly exceed it and fall back to the stream, so don't pay an
 	// allocation and copy just to throw the frame away.
-	frameLen := 3 + len(name) + len(addr) + len(payload)
+	frameLen := headroom + 3 + len(name) + len(addr) + len(payload)
 	if frameLen > dgramFrameBudget {
 		return nil, ErrDatagramTooLarge
 	}
-	frame := make([]byte, 0, frameLen)
+	frame := make([]byte, headroom, frameLen)
 	frame = append(frame, dgramFrameVersion, byte(len(name)))
 	frame = append(frame, name...)
 	frame = append(frame, byte(len(addr)))

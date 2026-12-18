@@ -17,6 +17,8 @@ package v1
 import (
 	"maps"
 
+	"github.com/samber/lo"
+
 	"github.com/fatedier/frp/pkg/util/util"
 )
 
@@ -75,12 +77,44 @@ type QUICOptions struct {
 	// periods never regrow the window — throughput decays over hours).
 	// Ignored when BrutalBandwidthMbps is set.
 	Congestion string `json:"congestion,omitempty"`
+	// Bond spreads the datagrams of udp proxies with quicDatagrams over
+	// several QUIC connections (paths) between this frpc and frps, and
+	// restores their order on the receiving side; see QUICBondOptions.
+	Bond QUICBondOptions `json:"bond,omitempty"`
+}
+
+// QUICBondOptions configures multipath bonding of the QUIC datagram lane.
+// The client dials every address in Paths as an extra QUIC connection to
+// the same frps (typically over another uplink, chosen by the destination)
+// and joins it to its session. Datagrams then use all live paths: the
+// fastest path until it is saturated, then the next one, so one tunneled
+// flow gets the sum of the uplinks; a path that stops answering leaves the
+// schedule within ~1.5 s. Streams (control, tcp proxies) stay on the
+// primary connection. If the primary address can't be reached at login,
+// frpc logs in over the first reachable address of Paths instead.
+type QUICBondOptions struct {
+	// Paths (frpc only): extra frps QUIC addresses, "host:port". Bonding
+	// is off when empty.
+	Paths []string `json:"paths,omitempty"`
+	// Enable is the switch. On frpc it is the startup state of the runtime
+	// switch (admin API PUT /api/bond, "frpc bond on|off") and drives both
+	// directions: frps bonds its sends only while the client's switch is
+	// on. On frps false refuses bond paths. Default true.
+	Enable *bool `json:"enable,omitempty"`
+	// ReorderTimeoutMs caps how long the receiver holds packets behind a
+	// missing one. 0 (default) derives it from the paths' RTT spread; gaps
+	// are normally given up much sooner, as soon as every path has
+	// delivered something sent after them.
+	ReorderTimeoutMs int `json:"reorderTimeoutMs,omitempty"`
 }
 
 func (c *QUICOptions) Complete() {
 	c.KeepalivePeriod = util.EmptyOr(c.KeepalivePeriod, 10)
 	c.MaxIdleTimeout = util.EmptyOr(c.MaxIdleTimeout, 30)
 	c.MaxIncomingStreams = util.EmptyOr(c.MaxIncomingStreams, 100000)
+	if c.Bond.Enable == nil {
+		c.Bond.Enable = lo.ToPtr(true)
+	}
 }
 
 type WebServerConfig struct {

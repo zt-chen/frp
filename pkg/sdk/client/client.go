@@ -97,6 +97,25 @@ func (c *Client) Stop(ctx context.Context) error {
 	return err
 }
 
+// GetBond returns the raw JSON of GET /api/bond.
+func (c *Client) GetBond(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+c.address+"/api/bond", nil)
+	if err != nil {
+		return "", err
+	}
+	return c.do(req)
+}
+
+// SetBond flips the quic bonding switch; returns the raw JSON state.
+func (c *Client) SetBond(ctx context.Context, enable bool) (string, error) {
+	body := fmt.Sprintf(`{"enable":%t}`, enable)
+	req, err := http.NewRequestWithContext(ctx, "PUT", "http://"+c.address+"/api/bond", strings.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	return c.do(req)
+}
+
 func (c *Client) GetConfig(ctx context.Context) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+c.address+"/api/config", nil)
 	if err != nil {

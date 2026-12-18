@@ -68,6 +68,31 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 	}
 }
 
+// TryAdd queues f unless the queue already holds limit frames; it never
+// blocks (frp fork). The bond uses limit = maxDatagramSendQueueLen for data,
+// so a stalled path can't block sends to the others, and a slightly higher
+// limit for its pings, which must not be dropped on a busy path.
+func (h *datagramQueue) TryAdd(f *wire.DatagramFrame, limit int) bool {
+	h.sendMx.Lock()
+	if h.sendQueue.Len() >= limit {
+		h.sendMx.Unlock()
+		return false
+	}
+	h.sendQueue.PushBack(f)
+	h.sendMx.Unlock()
+	h.hasData()
+	return true
+}
+
+// SendQueueLen returns how many DATAGRAM frames are queued and not yet
+// packed into a packet (frp fork: multipath bonding uses it as the
+// per-path backpressure signal).
+func (h *datagramQueue) SendQueueLen() int {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+	return h.sendQueue.Len()
+}
+
 // Peek gets the next DATAGRAM frame for sending.
 // If actually sent out, Pop needs to be called before the next call to Peek.
 func (h *datagramQueue) Peek() *wire.DatagramFrame {

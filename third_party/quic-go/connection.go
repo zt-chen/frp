@@ -2732,8 +2732,16 @@ func (c *Conn) onStreamCompleted(id protocol.StreamID) {
 // In addition, a datagram may be dropped before being sent out if the available packet size suddenly decreases.
 // If the payload is too large to be sent at the current time, a DatagramTooLargeError is returned.
 func (c *Conn) SendDatagram(p []byte) error {
+	f, err := c.newDatagramFrame(p)
+	if err != nil {
+		return err
+	}
+	return c.datagramQueue.Add(f)
+}
+
+func (c *Conn) newDatagramFrame(p []byte) (*wire.DatagramFrame, error) {
 	if !c.supportsDatagrams() {
-		return errors.New("datagram support disabled")
+		return nil, errors.New("datagram support disabled")
 	}
 
 	f := &wire.DatagramFrame{DataLenPresent: true}
@@ -2744,12 +2752,64 @@ func (c *Conn) SendDatagram(p []byte) error {
 		protocol.ByteCount(c.currentMTUEstimate.Load()),
 	)
 	if protocol.ByteCount(len(p)) > maxDataLen {
-		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
+		return nil, &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}
 	f.Data = make([]byte, len(p))
 	copy(f.Data, p)
-	return c.datagramQueue.Add(f)
+	return f, nil
 }
+
+// ErrDatagramQueueFull is returned by TrySendDatagram when the send queue is
+// full (frp fork).
+var ErrDatagramQueueFull = errors.New("datagram send queue full")
+
+// TrySendDatagram is SendDatagram without blocking: it returns
+// ErrDatagramQueueFull instead of waiting for room (frp fork).
+func (c *Conn) TrySendDatagram(p []byte) error {
+	f, err := c.newDatagramFrame(p)
+	if err != nil {
+		return err
+	}
+	if err := c.Context().Err(); err != nil {
+		return err
+	}
+	if !c.datagramQueue.TryAdd(f, maxDatagramSendQueueLen) {
+		return ErrDatagramQueueFull
+	}
+	return nil
+}
+
+// SendDatagramOverflow queues a small control datagram even when the queue
+// is at its normal limit, up to a hard cap, without blocking (frp fork). It
+// still waits behind the queued datagrams, so it only goes out once the
+// path drains.
+func (c *Conn) SendDatagramOverflow(p []byte) error {
+	f, err := c.newDatagramFrame(p)
+	if err != nil {
+		return err
+	}
+	if err := c.Context().Err(); err != nil {
+		return err
+	}
+	if !c.datagramQueue.TryAdd(f, maxDatagramSendQueueLen+64) {
+		return ErrDatagramQueueFull
+	}
+	return nil
+}
+
+// DatagramSendQueueLen returns how many DATAGRAM frames are waiting to be
+// packed (frp fork). The queue only grows when congestion control or
+// pacing holds packets back, so it measures how saturated this connection
+// is; SendDatagram blocks once it reaches its limit.
+func (c *Conn) DatagramSendQueueLen() int {
+	if c.datagramQueue == nil {
+		return 0
+	}
+	return c.datagramQueue.SendQueueLen()
+}
+
+// DatagramSendQueueCap is the queue length at which SendDatagram blocks.
+const DatagramSendQueueCap = maxDatagramSendQueueLen
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
 func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {

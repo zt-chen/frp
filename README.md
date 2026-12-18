@@ -26,6 +26,7 @@ proxy — stock peers keep working (they just stay on the stream path).
 | **`transport.quic.congestion = "bbr"`** — BBRv1 sender (ported from apernet/hysteria) selected per endpoint; the vendored quic-go fork adds a batched ack/loss event hook (`SendAlgorithmEx`) for its bandwidth sampler | **Connection aging**: cubic on a mostly-idle connection ratchets its cwnd down — sparse loss events cut multiplicatively while application-limited idle never regrows (qlog-observed 3.7 MB → 647 KB in 60 min, throughput −2× per 1.5 h) | netns (150 ms, 1 % loss): **BBR 44 M steady vs cubic 1 M**. Live: throughput at conn-age 100 min *better than fresh* (45.5 M vs 28.8 baseline) where cubic had decayed to 16–23 M |
 | **`transport.quic.brutalBandwidthMbps`** — fixed-rate Brutal sender (also from hysteria), paces at the configured rate regardless of loss | Paths where loss is pure policing/noise and any loss-reacting CC underuses the line | Kept available but **off by default**: on this path the evening loss is congestion-type, and a right-sized Brutal lost to adaptive CC (32 vs 43 M). Use only with a known, stable line rate |
 | **`QLOGDIR` env** — per-connection qlog traces (cwnd/RTT/loss/MTU time series), no-op when unset | QUIC internals are invisible to kernel tools; the aging diagnosis needed cwnd over time | This is how the cubic ratchet was found |
+| **`transport.quic.bond`** — multipath bonding of the datagram lane: frpc joins extra QUIC connections (other uplinks) to its session; datagrams use all live paths, the receiver restores order; runtime switch `frpc bond on\|off` | One tunneled flow is capped by one uplink, and an uplink failure takes the tunnel down until re-login | Two emulated 20 Mbit/s lines (15/45 ms): **37/36 Mbit/s (vs 18.5 single), 0 reordered packets delivered**; primary cut mid-stream → traffic continues on the other line within ~0.25 s; login falls back to a bond path when the primary is unreachable |
 
 The quic-go changes live in `third_party/quic-go` (vendored v0.55.0 via a
 `go.mod` replace): `Config.InitialPacketSize` interplay fixes,
@@ -51,6 +52,53 @@ localPort = 10443
 remotePort = 10443
 quicDatagrams = true   # unreliable datagram fast path (negotiated per proxy)
 ```
+
+### Multipath bonding (`transport.quic.bond`)
+
+```toml
+# frpc.toml — frps needs the new binary, no config (transport.quic.bond.enable
+# defaults to true there; set false to refuse bond paths)
+serverAddr = "vps.example.org"
+serverPort = 710                               # primary path, e.g. routed via uplink 1
+auth.additionalScopes = ["NewWorkConns"]       # required on both sides for bonding
+transport.protocol = "quic"
+transport.quic.bond.paths = ["vps.example.org:711"]   # extra path(s), e.g. routed via uplink 2
+#transport.quic.bond.enable = true             # startup state of the runtime switch
+#transport.quic.bond.reorderTimeoutMs = 0      # 0 = adaptive (fallback only, see below)
+webServer.addr = "127.0.0.1"                   # for `frpc bond` / GET,PUT /api/bond
+webServer.port = 7400
+```
+
+How it works (details in `pkg/proto/udp/bond.go`):
+
+- After login frpc dials every `paths` address and joins the connection to
+  its session with a `NewBondPath` message (authenticated like a work
+  connection). Streams — control, tcp proxies, the udp work connection —
+  stay on the primary connection; only udp-proxy **datagrams** are bonded.
+- Bonded datagrams carry a 32-bit sequence number (5 extra bytes). The
+  sender prefers the lowest-RTT path whose QUIC datagram queue is short and
+  spills to the next path once it backs up (the queue only grows when the
+  path's congestion control holds it back), so the split follows each
+  line's real capacity.
+- The receiver releases packets in order. A gap is given up as soon as
+  every live path has delivered something sent after it (paths are FIFO;
+  pings every 100 ms carry a "committed" mark so idle paths count too); the
+  reorder timer is only a fallback.
+- Pings also prove each path works both ways; a path without an echo for
+  1.5 s leaves the schedule (and rejoins by itself). Nothing is sent bonded
+  until the peer has answered a ping, so stock peers keep working.
+- The switch is the client's: `frpc bond off` (or `PUT /api/bond
+  {"enable":false}`) reverts both directions to the unbonded datagram path,
+  frame for frame, within a ping interval; the extra connections stay up
+  so `on` is instant. `frpc bond` shows per-path RTT, liveness, queue and
+  counters plus reorder statistics.
+- If the primary address is unreachable at login, frpc logs in over the
+  first reachable bond path, and keeps retrying the others as bond paths.
+
+Limits: the primary connection's death still re-logs the session in (after
+`transport.quic.maxIdleTimeout`, default 30 s; bonded datagrams keep flowing
+over the other paths until then), and the bonded flow sees the slower
+path's latency.
 
 Sizing rule of thumb: the relayed UDP payload + 38 (DTLS overhead, if any)
 + ~33 (frame header) must stay under `initialPacketSize − 100`, and
