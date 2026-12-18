@@ -2284,7 +2284,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 	for {
 		buf := getPacketBuffer()
 		ecn := c.sentPacketHandler.ECNMode(true)
-		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), ecn, now); err != nil {
+		if _, err := c.appendOneShortHeaderPacket(buf, c.maxPacketSize(), 0, ecn, now); err != nil {
 			if err == errNothingToPack {
 				buf.Release()
 				return nil
@@ -2319,11 +2319,49 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	buf := getLargePacketBuffer()
 	maxSize := c.maxPacketSize()
+	// frp fork: the GSO segment size is the size of the batch's first
+	// packet, not maxSize. Packets carrying DATAGRAM frames (tunnelled UDP)
+	// are rarely full-size, so upstream ended every batch after one packet:
+	// one sendmsg per packet, the main CPU cost of a relay on a small VM.
+	// A later packet joins the batch at that size, or up to gsoPadSlack
+	// bytes smaller (padded to it); a smaller one ends the batch as its last
+	// segment, a larger one is sent in the next batch.
+	var segSize protocol.ByteCount
+	var segs int
+	// a single packet goes out with gsoSize maxSize, as upstream does
+	gso := func() uint16 {
+		if segs == 1 {
+			return uint16(maxSize)
+		}
+		return uint16(segSize)
+	}
 
 	ecn := c.sentPacketHandler.ECNMode(true)
 	for {
 		var dontSendMore bool
-		size, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
+		var size protocol.ByteCount
+		var err error
+		if buf.Len() == 0 {
+			size, err = c.appendOneShortHeaderPacket(buf, maxSize, 0, ecn, now)
+			segSize = size
+			if err == nil {
+				segs = 1
+			}
+		} else {
+			scratch := getPacketBuffer()
+			size, err = c.appendOneShortHeaderPacket(scratch, maxSize, segSize, ecn, now)
+			if err == nil {
+				if size > segSize {
+					// gsoCanExtend left room for this batch and the next
+					c.sendQueue.Send(buf, gso(), ecn)
+					buf = getLargePacketBuffer()
+					segSize, segs = size, 0
+				}
+				buf.Data = append(buf.Data, scratch.Data...)
+				segs++
+			}
+			scratch.Release()
+		}
 		if err != nil {
 			if err != errNothingToPack {
 				return err
@@ -2353,11 +2391,12 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		// 2. The last packet appended was a full-size packet
 		// 3. The next packet will have the same ECN marking
 		// 4. We still have enough space for another full-size packet in the buffer
-		if !dontSendMore && size == maxSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
+		if !dontSendMore && size == segSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() &&
+			c.gsoCanExtend(segSize, maxSize) {
 			continue
 		}
 
-		c.sendQueue.Send(buf, uint16(maxSize), ecn)
+		c.sendQueue.Send(buf, gso(), ecn)
 
 		if dontSendMore {
 			return nil
@@ -2378,6 +2417,22 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 		ecn = nextECN
 		buf = getLargePacketBuffer()
 	}
+}
+
+// gsoPadSlack is the most padding added to fit a packet into a GSO batch.
+const gsoPadSlack = 32
+
+// gsoCanExtend reports whether one more packet may be packed into the
+// current GSO batch (frp fork). A batch of full-size packets needs only the
+// send-queue slot it will take (checked after every Send). A batch of
+// smaller segments needs a second free slot: the next packet may come out
+// larger than the segments, and then two buffers go to the queue.
+func (c *Conn) gsoCanExtend(segSize, maxSize protocol.ByteCount) bool {
+	if segSize == maxSize {
+		return true
+	}
+	sq, ok := c.sendQueue.(*sendQueue)
+	return ok && len(sq.queue) <= sendQueueCapacity-2
 }
 
 func (c *Conn) resetPacingDeadline() {
@@ -2456,9 +2511,15 @@ func (c *Conn) sendProbePacket(sendMode ackhandler.SendMode, now monotime.Time) 
 
 // appendOneShortHeaderPacket appends a new packet to the given packetBuffer.
 // If there was nothing to pack, the returned size is 0.
-func (c *Conn) appendOneShortHeaderPacket(buf *packetBuffer, maxSize protocol.ByteCount, ecn protocol.ECN, now monotime.Time) (protocol.ByteCount, error) {
+func (c *Conn) appendOneShortHeaderPacket(buf *packetBuffer, maxSize, padTo protocol.ByteCount, ecn protocol.ECN, now monotime.Time) (protocol.ByteCount, error) {
 	startLen := buf.Len()
-	p, err := c.packer.AppendPacket(buf, maxSize, now, c.version)
+	var p shortHeaderPacket
+	var err error
+	if pp, ok := c.packer.(*packetPacker); ok && padTo > 0 {
+		p, err = pp.appendPacketPadTo(buf, maxSize, padTo, now, c.version)
+	} else {
+		p, err = c.packer.AppendPacket(buf, maxSize, now, c.version)
+	}
 	if err != nil {
 		return 0, err
 	}

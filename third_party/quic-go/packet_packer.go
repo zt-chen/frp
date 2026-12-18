@@ -495,6 +495,32 @@ func (p *packetPacker) appendPacket(
 	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
 }
 
+// appendPacketPadTo packs like AppendPacket. If the packet comes out at most
+// gsoPadSlack bytes smaller than padTo, it is padded to exactly padTo, so it
+// can be a segment of a GSO batch of padTo-sized packets (frp fork).
+func (p *packetPacker) appendPacketPadTo(buf *packetBuffer, maxPacketSize, padTo protocol.ByteCount, now monotime.Time, v protocol.Version) (shortHeaderPacket, error) {
+	sealer, err := p.cryptoSetup.Get1RTTSealer()
+	if err != nil {
+		return shortHeaderPacket{}, err
+	}
+	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
+	connID := p.getDestConnID()
+	hdrLen := wire.ShortHeaderLen(connID, pnLen)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, false, true, now, v)
+	if pl.length == 0 {
+		return shortHeaderPacket{}, errNothingToPack
+	}
+	size := hdrLen + pl.length + protocol.ByteCount(sealer.Overhead())
+	if minPayload := 4 - protocol.ByteCount(pnLen); pl.length < minPayload {
+		size += minPayload - pl.length // appendShortHeaderPacket pads to this
+	}
+	var padding protocol.ByteCount
+	if size < padTo && padTo-size <= gsoPadSlack {
+		padding = padTo - size
+	}
+	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, sealer.KeyPhase(), pl, padding, maxPacketSize, sealer, false, v)
+}
+
 func (p *packetPacker) maybeGetCryptoPacket(
 	maxPacketSize protocol.ByteCount,
 	encLevel protocol.EncryptionLevel,
