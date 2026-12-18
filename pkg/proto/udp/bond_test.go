@@ -379,8 +379,14 @@ func TestBondDisabledSendsPlainOnPrimary(t *testing.T) {
 	waitBonding(t, bp.client, 2)
 	require.Eventually(t, bp.server.effective, 2*time.Second, 20*time.Millisecond)
 	before := len(got.snapshot())
-	blast(t, bp.clientMux, 300*time.Millisecond, 500, 40, &seq)
+	// 1000 B at 30 Mbit/s: a packet rate the race detector keeps up with
+	blast(t, bp.clientMux, 300*time.Millisecond, 1000, 30, &seq)
 	time.Sleep(300 * time.Millisecond)
+	{
+		cst, sst := bp.client.Status(), bp.server.Status()
+		t.Logf("after enable: got %d of %d (before %d); client q %d drops %d unbonded %d paths %+v; server delivered %d lost %d late %d",
+			len(got.snapshot()), seq, before, cst.SendQueue, cst.QueueDrops, cst.Unbonded, cst.Paths, sst.Delivered, sst.Lost, sst.Late)
+	}
 	require.GreaterOrEqual(t, len(got.snapshot()), int(seq)*95/100)
 	require.Greater(t, bp.server.Status().Delivered, uint64(len(got.snapshot())-before)/2)
 }
@@ -550,4 +556,29 @@ func TestBondPingFeedbackIsOptional(t *testing.T) {
 	bp.client.handle(p, ping)
 	require.Equal(t, uint32(7), uint32(p.peerFb.Load()>>32))
 	require.Zero(t, p.rate.status().capBps)
+}
+
+func TestPathRateStaleFeedbackHalves(t *testing.T) {
+	var r pathRate
+	srtt := 100 * time.Millisecond
+	ms := int64(time.Millisecond)
+	now := time.Now().UnixNano()
+	// an idle path with an old baseline: traffic starting is not "stale"
+	r.onFeedback(now, 0, 0, 0, now, srtt)
+	now += 1900 * ms
+	r.checkStale(now, 0, srtt)
+	r.checkStale(now+100*ms, 300, srtt)
+	r.checkStale(now+200*ms, 600, srtt)
+	require.Zero(t, r.status().capBps, "fresh traffic is not stale")
+	// feedback for a ping sent after those frames clears it
+	r.onFeedback(now+150*ms, 300, 300_000, 300, now+500*ms, srtt)
+	r.onFeedback(now+450*ms, 600, 600_000, 600, now+800*ms, srtt) // 1 MB/s, clean
+	r.checkStale(now+900*ms, 900, srtt)
+	require.Zero(t, r.status().capBps)
+	// then nothing comes back while frames keep going out
+	r.checkStale(now+1500*ms, 1200, srtt)
+	require.Zero(t, r.status().capBps, "not stale yet")
+	r.checkStale(now+2100*ms, 1500, srtt)
+	require.InDelta(t, 500_000, r.status().capBps, 1, "halved from the last delivery rate")
+	require.False(t, r.baseOK, "measurement restarts")
 }

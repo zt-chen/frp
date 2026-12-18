@@ -50,15 +50,21 @@ const (
 	// (the line got slower)
 	bondLossHeavy = 0.10
 	bondCutFactor = 0.97
-	// probing: slow near the known peak, fast when far below it
-	bondProbeStep     = 0.015
-	bondProbeStepFast = 0.10
-	bondProbeAdd      = 25_000  // bytes/s (0.2 Mbit/s)
-	bondMinCap        = 125_000 // bytes/s (1 Mbit/s)
+	// probing, per evaluation (~3 a second): gentle, since every probe
+	// past a policer's rate costs a burst of loss; fast only to recover
+	// from a cut far below the recent peak
+	bondProbeStep      = 0.02
+	bondProbeStepFast  = 0.08
+	bondProbeFastBelow = 0.5     // of the peak
+	bondProbeAdd       = 40_000  // bytes/s (0.32 Mbit/s)
+	bondMinCap         = 125_000 // bytes/s (1 Mbit/s)
 	// a cut never goes below this share of the recent peak delivery, so
 	// non-congestive loss cannot ratchet a path down to nothing
 	bondCutFloorShare = 0.25
 	bondPeakHold      = 30 * time.Second
+	// a path we keep sending on whose feedback stopped (its QUIC connection
+	// stalls once a burst of loss starves it of acks) is halved after this
+	bondFeedbackStale = time.Second
 	// token bucket depth
 	bondBurstTime = 5 * time.Millisecond
 	bondBurstMin  = 4 * 1400
@@ -78,6 +84,12 @@ type pathRate struct {
 	basePkts  uint32
 	baseBytes uint64
 	baseRx    uint32
+
+	// frames went out at pendSince (tx count pendMark then) and no feedback
+	// has covered them yet; 0 = nothing pending
+	pendSince int64
+	pendMark  uint32
+	seenTx    uint32
 
 	loss, delivered, sent float64 // last interval, for status
 	peak                  float64
@@ -147,6 +159,9 @@ func (r *pathRate) onFeedback(sentAt int64, txPkts uint32, txBytes uint64, rx ui
 	setBase := func() {
 		r.baseOK, r.baseAt, r.basePkts, r.baseBytes, r.baseRx = true, sentAt, txPkts, txBytes, rx
 	}
+	if r.pendSince != 0 && int32(txPkts-r.pendMark) >= 0 {
+		r.pendSince = 0 // a ping sent after the pending frames came back
+	}
 	if !r.baseOK || sentAt <= r.baseAt {
 		if !r.baseOK {
 			setBase()
@@ -194,11 +209,43 @@ func (r *pathRate) onFeedback(sentAt int64, txPkts uint32, txBytes uint64, rx ui
 	case loss < bondLossProbe && r.capBps > 0 && now-r.limitedAt < 2*int64(bondRateWindow) &&
 		now-r.lastCut > settle:
 		step := bondProbeStep
-		if r.capBps < 0.8*r.peak {
+		if r.capBps < bondProbeFastBelow*r.peak {
 			step = bondProbeStepFast
 		}
 		r.capBps = r.capBps*(1+step) + bondProbeAdd
 	}
+}
+
+// checkStale runs every ping interval: when frames went out on the path
+// and no feedback has covered them for srtt + bondFeedbackStale, the path
+// is halved (from its cap, or its last delivery rate if lower) and its
+// measurement restarts.
+func (r *pathRate) checkStale(now int64, txPkts uint32, srtt time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if txPkts != r.seenTx {
+		if r.pendSince == 0 {
+			r.pendSince, r.pendMark = now, txPkts
+		}
+		r.seenTx = txPkts
+	}
+	limit := int64(srtt + bondFeedbackStale)
+	if r.pendSince == 0 || now-r.pendSince < limit || now-r.lastCut < limit ||
+		txPkts-r.pendMark < bondRateMinPkts {
+		return
+	}
+	ref := r.capBps
+	if ref == 0 || (r.delivered > 0 && r.delivered < ref) {
+		ref = r.delivered
+	}
+	if c := max(ref/2, bondMinCap); r.capBps == 0 || c < r.capBps {
+		r.capBps = c
+		r.tokens = min(r.tokens, r.burst())
+	}
+	r.lastCut = now
+	r.cuts++
+	r.baseOK = false
+	r.pendSince = 0
 }
 
 type pathRateStatus struct {

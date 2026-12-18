@@ -496,7 +496,9 @@ func (p *bondPath) pingLoop() {
 	defer t.Stop()
 	ctx := p.qc.Context()
 	for {
-		p.srtt.Store(int64(p.qc.ConnectionStats().SmoothedRTT))
+		srtt := p.qc.ConnectionStats().SmoothedRTT
+		p.srtt.Store(int64(srtt))
+		p.rate.checkStale(time.Now().UnixNano(), uint32(p.txPackets.Load()), srtt)
 		p.sendPing()
 		select {
 		case <-ctx.Done():
