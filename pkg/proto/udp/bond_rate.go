@@ -68,6 +68,18 @@ const (
 	// token bucket depth
 	bondBurstTime = 5 * time.Millisecond
 	bondBurstMin  = 4 * 1400
+	// Soft tier: paths first take traffic only up to this share of their
+	// cap; the rest of a cap is used once every path is at its soft limit.
+	// A moderate load is then spread over the paths below their policers,
+	// instead of filling the fastest path to its cap, where probing keeps
+	// pushing it into the policer.
+	bondSoftShare = 0.85
+	// After a loss cut the path remembers the delivery rate where the loss
+	// began (its ceiling) and probes only up to bondCeilShare of it; past
+	// the ceiling only once bondCeilHold has passed since the cut.
+	bondCeilShare = 0.99
+	bondCeilHold  = 8 * time.Second
+	bondCeilPress = 0.9 // sent/cap at the cut for it to set a ceiling
 )
 
 type pathRate struct {
@@ -75,6 +87,8 @@ type pathRate struct {
 
 	capBps    float64 // bytes/s; 0 = uncapped
 	tokens    float64
+	soft      float64 // soft-tier tokens, refilled at bondSoftShare*capBps
+	ceil      float64 // delivery rate at the last loss cut; 0 = unknown
 	tokAt     int64
 	limitedAt int64 // last time the cap held a frame back
 	lastCut   int64
@@ -104,10 +118,29 @@ func (r *pathRate) burst() float64 {
 func (r *pathRate) refill(now int64) {
 	if r.tokAt == 0 {
 		r.tokens = r.burst()
+		r.soft = r.burst() * bondSoftShare
 	} else if dt := now - r.tokAt; dt > 0 {
-		r.tokens = min(r.burst(), r.tokens+r.capBps*float64(dt)/1e9)
+		add := r.capBps * float64(dt) / 1e9
+		r.tokens = min(r.burst(), r.tokens+add)
+		r.soft = min(r.burst()*bondSoftShare, r.soft+add*bondSoftShare)
 	}
 	r.tokAt = now
+}
+
+// takeSoft reserves n bytes within the path's soft tier (and its cap).
+func (r *pathRate) takeSoft(n int, now int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capBps == 0 {
+		return true
+	}
+	r.refill(now)
+	if r.soft >= float64(n) && r.tokens >= float64(n) {
+		r.soft -= float64(n)
+		r.tokens -= float64(n)
+		return true
+	}
+	return false
 }
 
 // take reserves n bytes of the path's budget.
@@ -127,10 +160,13 @@ func (r *pathRate) take(n int, now int64) bool {
 }
 
 // refund returns a reservation the path could not use.
-func (r *pathRate) refund(n int) {
+func (r *pathRate) refund(n int, soft bool) {
 	r.mu.Lock()
 	if r.capBps > 0 {
 		r.tokens = min(r.burst(), r.tokens+float64(n))
+		if soft {
+			r.soft = min(r.burst()*bondSoftShare, r.soft+float64(n))
+		}
 	}
 	r.mu.Unlock()
 }
@@ -199,10 +235,19 @@ func (r *pathRate) onFeedback(sentAt int64, txPkts uint32, txBytes uint64, rx ui
 	switch {
 	case loss > bondLossCut && now-r.lastCut > settle &&
 		(r.capBps == 0 || sentRate > 0.8*r.capBps || loss > bondLossHeavy):
+		prevCap := r.capBps
 		c := max(deliv*bondCutFactor, bondCutFloorShare*r.peak, bondMinCap)
 		if r.capBps == 0 || c < r.capBps {
 			r.capBps = c
-			r.tokens = min(r.tokens, r.burst())
+			r.clampTokens()
+		}
+		// A ceiling only from a path pressing its cap: probing ran into the
+		// line's rate. Loss at a lower rate (bursts, a fresh uncapped path)
+		// says nothing about where the line's rate is.
+		if prevCap > 0 && sentRate > bondCeilPress*prevCap {
+			r.ceil = deliv
+		} else {
+			r.ceil = 0
 		}
 		r.lastCut = now
 		r.cuts++
@@ -212,8 +257,17 @@ func (r *pathRate) onFeedback(sentAt int64, txPkts uint32, txBytes uint64, rx ui
 		if r.capBps < bondProbeFastBelow*r.peak {
 			step = bondProbeStepFast
 		}
-		r.capBps = r.capBps*(1+step) + bondProbeAdd
+		next := r.capBps*(1+step) + bondProbeAdd
+		if lim := r.ceil * bondCeilShare; r.ceil > 0 && next > lim && now-r.lastCut < int64(bondCeilHold) {
+			next = max(r.capBps, lim) // up to just below the known ceiling, no further yet
+		}
+		r.capBps = next
 	}
+}
+
+func (r *pathRate) clampTokens() {
+	r.tokens = min(r.tokens, r.burst())
+	r.soft = min(r.soft, r.burst()*bondSoftShare)
 }
 
 // checkStale runs every ping interval: when frames went out on the path
@@ -240,7 +294,7 @@ func (r *pathRate) checkStale(now int64, txPkts uint32, srtt time.Duration) {
 	}
 	if c := max(ref/2, bondMinCap); r.capBps == 0 || c < r.capBps {
 		r.capBps = c
-		r.tokens = min(r.tokens, r.burst())
+		r.clampTokens()
 	}
 	r.lastCut = now
 	r.cuts++

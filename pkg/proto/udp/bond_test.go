@@ -582,3 +582,76 @@ func TestPathRateStaleFeedbackHalves(t *testing.T) {
 	require.InDelta(t, 500_000, r.status().capBps, 1, "halved from the last delivery rate")
 	require.False(t, r.baseOK, "measurement restarts")
 }
+
+func TestPathRateSoftTier(t *testing.T) {
+	var r pathRate
+	now := time.Now().UnixNano()
+	r.capBps = 1_000_000 // 1 MB/s
+	// one second of 1000-byte frames offered at 2 MB/s, soft tier only
+	soft := 0
+	for i := 0; i < 2000; i++ {
+		if r.takeSoft(1000, now) {
+			soft++
+		}
+		now += int64(500 * time.Microsecond)
+	}
+	require.InDelta(t, 850, soft, 30, "soft tier passes ~85%% of the cap")
+	// the full cap still has the remaining ~15%
+	full := 0
+	for i := 0; i < 2000; i++ {
+		if r.takeSoft(1000, now) || r.take(1000, now) {
+			full++
+		}
+		now += int64(500 * time.Microsecond)
+	}
+	require.InDelta(t, 1000, full, 30, "soft + full tiers pass the whole cap")
+	// an uncapped path takes everything in the soft tier
+	var u pathRate
+	require.True(t, u.takeSoft(1500, now))
+}
+
+func TestPathRateCeilingHold(t *testing.T) {
+	var r pathRate
+	srtt := 50 * time.Millisecond
+	now := time.Now().UnixNano()
+	ms := int64(time.Millisecond)
+	var tx, rx uint32
+	var txB uint64
+	report := func(sent, got uint32) {
+		tx += sent
+		rx += got
+		txB += uint64(sent) * 1000
+		now += 300 * ms
+		r.onFeedback(now, tx, txB, rx, now, srtt)
+	}
+	limited := func() {
+		r.mu.Lock()
+		r.limitedAt = now
+		r.mu.Unlock()
+	}
+	report(300, 300)
+	report(300, 240) // first cut, uncapped: no ceiling from it
+	require.Zero(t, r.ceil)
+	limited()
+	report(230, 230) // held at its cap, clean: probes a little
+	// pressing its cap, 10% lost: a ceiling
+	limited()
+	report(300, 270) // 900 kB/s got through: the ceiling
+	ceil := 900_000.0
+	require.InDelta(t, ceil, r.ceil, 1)
+	require.Less(t, r.status().capBps, ceil)
+	// probing within the hold stops just below the ceiling
+	for i := 0; i < 15; i++ {
+		limited()
+		report(270, 270)
+	}
+	require.InDelta(t, ceil*bondCeilShare, r.status().capBps, 1, "held just below the ceiling")
+	// after the hold it probes past it again
+	for now-r.lastCut < int64(bondCeilHold) {
+		limited()
+		report(270, 270)
+	}
+	limited()
+	report(270, 270)
+	require.Greater(t, r.status().capBps, ceil)
+}

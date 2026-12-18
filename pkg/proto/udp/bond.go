@@ -460,29 +460,39 @@ func (b *Bond) sendLoop() {
 func (b *Bond) dispatch(frame []byte, paths []*bondPath, now int64) (sent bool, wait time.Duration) {
 	wait = bondFullWait
 	tooLarge := 0
-	for _, p := range sendOrder(paths) {
-		if !p.rate.take(len(frame), now) {
-			wait = min(wait, p.rate.waitFor(len(frame), now))
-			continue
+	order := sendOrder(paths)
+	// Pass 1 fills each path only up to its soft tier, so a moderate load
+	// spreads over the paths below their caps; pass 2 uses the full caps.
+	for pass := 0; pass < 2; pass++ {
+		soft := pass == 0
+		for _, p := range order {
+			if soft {
+				if !p.rate.takeSoft(len(frame), now) {
+					continue
+				}
+			} else if !p.rate.take(len(frame), now) {
+				wait = min(wait, p.rate.waitFor(len(frame), now))
+				continue
+			}
+			binary.BigEndian.PutUint32(frame[1:5], b.nextSeq)
+			err := p.qc.TrySendDatagram(frame)
+			if err == nil {
+				b.nextSeq++
+				// Published after the frame is queued: a ping that reads
+				// committed must only cover frames already in a path's FIFO.
+				b.committed.Store(b.nextSeq)
+				p.txPackets.Add(1)
+				p.txBytes.Add(uint64(len(frame)))
+				return true, 0
+			}
+			p.rate.refund(len(frame), soft)
+			var tl *quic.DatagramTooLargeError
+			if errors.As(err, &tl) && !soft {
+				tooLarge++
+			}
+			// queue full, or the connection is gone (it leaves the
+			// candidates once its echoes stop)
 		}
-		binary.BigEndian.PutUint32(frame[1:5], b.nextSeq)
-		err := p.qc.TrySendDatagram(frame)
-		if err == nil {
-			b.nextSeq++
-			// Published after the frame is queued: a ping that reads
-			// committed must only cover frames already in a path's FIFO.
-			b.committed.Store(b.nextSeq)
-			p.txPackets.Add(1)
-			p.txBytes.Add(uint64(len(frame)))
-			return true, 0
-		}
-		p.rate.refund(len(frame))
-		var tl *quic.DatagramTooLargeError
-		if errors.As(err, &tl) {
-			tooLarge++
-		}
-		// queue full, or the connection is gone (it leaves the
-		// candidates once its echoes stop)
 	}
 	if tooLarge == len(paths) {
 		b.queueDrops.Add(1)
