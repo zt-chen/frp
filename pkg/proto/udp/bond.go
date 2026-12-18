@@ -40,6 +40,7 @@ import (
 //
 //	data  [0]=0xF2 [1:5]=seq (u32, big endian) [5:]=a complete 0xF1 frame
 //	ping  [0]=0xF3 [1]=flags [2:6]=committed [6:10]=counter [10:14]=echo
+//	      [14:18]=fbRx (optional: peers before the rate control send 14 bytes)
 //
 // seq numbers every bonded datagram of the bond in send order. A ping goes
 // out on every path every bondPingInterval and carries:
@@ -52,6 +53,8 @@ import (
 //     a path is only used for sending while it has a recent echo.
 //   - flags: bit 0 = the sender wants bonding. The client is authoritative:
 //     the server bonds its sends only while the client's flag is set.
+//   - fbRx: how many data frames had arrived on this path when the echoed
+//     ping arrived; drives the per-path rate control (bond_rate.go).
 //
 // Nothing is sent as 0xF2 before the peer has echoed a ping, so a peer
 // without bonding support keeps getting plain 0xF1 frames. With bonding
@@ -61,6 +64,7 @@ const (
 	bondPingVersion   = 0xF3
 	bondDataHeaderLen = 5
 	bondPingLen       = 14
+	bondPingLenFb     = 18
 
 	bondFlagWantBond = 0x01
 
@@ -84,6 +88,11 @@ const (
 	bondMinReorderWait = 100 * time.Millisecond
 	bondMaxReorderWait = time.Second
 	bondPingRing       = 64
+	// Frames wait in the bond's send queue for a path with budget at most
+	// this long (then they are dropped, like at any bottleneck queue), and
+	// the queue holds at most this many.
+	bondQueueMaxDelay = 60 * time.Millisecond
+	bondQueueMaxLen   = 4096
 )
 
 // BondRole says which end of the bond this is.
@@ -123,9 +132,11 @@ type Bond struct {
 	primary *bondPath
 	closed  bool
 
-	sendMu    sync.Mutex
-	nextSeq   uint32 // guarded by sendMu
-	committed atomic.Uint32
+	q          *sendQueue
+	nextSeq    uint32 // owned by sendLoop
+	committed  atomic.Uint32
+	queueDrops atomic.Uint64
+	unbonded   atomic.Uint64 // queued frames sent plain: no path was usable
 
 	rx *reorderer
 
@@ -136,6 +147,8 @@ type Bond struct {
 type pingRecord struct {
 	counter uint32
 	at      int64
+	txPkts  uint32 // data frames sent on the path before this ping
+	txBytes uint64
 }
 
 type bondPath struct {
@@ -151,12 +164,16 @@ type bondPath struct {
 	pingCounter uint32
 	pingRing    [bondPingRing]pingRecord
 
-	lastPeerCounter atomic.Uint32
-	lastConfirmed   atomic.Int64 // unix ns: send time of the newest ping of ours the peer echoed
-	lastRx          atomic.Int64 // unix ns: last frame of any kind received on this path
+	// newest peer ping counter (high 32 bits) and rxData when it arrived
+	peerFb        atomic.Uint64
+	lastConfirmed atomic.Int64 // unix ns: send time of the newest ping of ours the peer echoed
+	lastRx        atomic.Int64 // unix ns: last frame of any kind received on this path
 
-	txPackets, txBytes atomic.Uint64
-	rxPackets, rxBytes atomic.Uint64
+	txPackets, txBytes atomic.Uint64 // bonded data frames only
+	rxPackets, rxBytes atomic.Uint64 // every frame
+	rxData             atomic.Uint32 // bonded data frames
+
+	rate pathRate
 }
 
 // BondFor returns the bond rooted at primary, creating it on first use.
@@ -169,6 +186,7 @@ func BondFor(primary *quic.Conn, opts BondOptions) *Bond {
 		mux:       m,
 		role:      opts.Role,
 		fixedWait: opts.ReorderTimeout,
+		q:         newSendQueue(),
 		done:      make(chan struct{}),
 	}
 	b.enabled.Store(opts.Enabled)
@@ -179,6 +197,7 @@ func BondFor(primary *quic.Conn, opts BondOptions) *Bond {
 		return m.bond.Load()
 	}
 	go b.primary.pingLoop()
+	go b.sendLoop()
 	go func() {
 		select {
 		case <-primary.Context().Done():
@@ -364,18 +383,14 @@ func sendOrder(paths []*bondPath) []*bondPath {
 	return fast
 }
 
-// bondFullWait is how long a sender sleeps when every path's queue is full
-// before looking again; the queues hold several ms of traffic.
+// bondFullWait is how long the sender sleeps when every path's queue is
+// full before looking again; the queues hold several ms of traffic.
 const bondFullWait = 300 * time.Microsecond
 
-// trySend sends one udp packet over the bond. handled=false means the bond
+// trySend queues one udp packet on the bond. handled=false means the bond
 // is not in use right now and the caller sends it the unbonded way.
 func (b *Bond) trySend(name string, addr *net.UDPAddr, payload []byte) (handled bool, err error) {
-	if !b.effective() {
-		return false, nil
-	}
-	paths := b.sendCandidates()
-	if len(paths) == 0 {
+	if !b.effective() || len(b.sendCandidates()) == 0 {
 		return false, nil
 	}
 	frame, err := buildDgramFrame(bondDataHeaderLen, name, addr, payload)
@@ -383,47 +398,97 @@ func (b *Bond) trySend(name string, addr *net.UDPAddr, payload []byte) (handled 
 		return true, err
 	}
 	frame[0] = bondDataVersion
+	if !b.q.push(frame, time.Now().UnixNano()) {
+		b.queueDrops.Add(1)
+	}
+	return true, nil
+}
 
-	b.sendMu.Lock()
-	defer b.sendMu.Unlock()
-	seq := b.nextSeq
-	b.nextSeq++
-	// Publish after the frame is queued: a ping that reads committed must
-	// only cover frames already in some path's FIFO queue.
-	defer b.committed.Store(b.nextSeq)
-	binary.BigEndian.PutUint32(frame[1:5], seq)
-
+// sendLoop hands queued frames to paths: the fastest path with budget and
+// room first. Sequence numbers are assigned here, in send order.
+func (b *Bond) sendLoop() {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
 	for {
-		for _, p := range sendOrder(paths) {
-			err := p.qc.TrySendDatagram(frame)
-			if err == nil {
-				p.txPackets.Add(1)
-				p.txBytes.Add(uint64(len(frame)))
-				return true, nil
-			}
-			var tooLarge *quic.DatagramTooLargeError
-			if errors.As(err, &tooLarge) {
-				return true, ErrDatagramTooLarge
-			}
-			if !errors.Is(err, quic.ErrDatagramQueueFull) {
-				// the path's connection is gone
-				paths = slices.DeleteFunc(paths, func(x *bondPath) bool { return x == p })
+		item, ok := b.q.peek()
+		if !ok {
+			select {
+			case <-b.q.notify:
+				continue
+			case <-b.done:
+				return
 			}
 		}
-		// Every queue is full (or every path just died): wait for room,
-		// re-reading liveness so a dead path, whose queue never drains,
-		// drops out of the schedule.
+		now := time.Now().UnixNano()
+		if now-item.at > int64(bondQueueMaxDelay) {
+			b.q.pop()
+			b.queueDrops.Add(1)
+			continue
+		}
+		paths := b.sendCandidates()
+		if len(paths) == 0 {
+			// Nothing usable (the peer stopped echoing, or the switch went
+			// off and the server side stopped bonding): send the inner
+			// plain frame on the primary, as the unbonded path would.
+			b.q.pop()
+			if b.mux.qc.TrySendDatagram(item.frame[bondDataHeaderLen:]) == nil {
+				b.unbonded.Add(1)
+			} else {
+				b.queueDrops.Add(1)
+			}
+			continue
+		}
+		sent, wait := b.dispatch(item.frame, paths, now)
+		if sent {
+			b.q.pop()
+			continue
+		}
+		wait = min(max(wait, 50*time.Microsecond), 2*time.Millisecond)
+		timer.Reset(wait)
 		select {
+		case <-timer.C:
 		case <-b.done:
-			return true, errBondClosed
-		case <-time.After(bondFullWait):
-		}
-		if paths = b.sendCandidates(); len(paths) == 0 {
-			// Nothing usable left: send it the unbonded way. The seq
-			// becomes a gap the receiver skips.
-			return false, nil
+			return
 		}
 	}
+}
+
+// dispatch tries to send frame on one of paths. sent=true also when the
+// frame had to be dropped (too large for every path); otherwise wait says
+// when a path may take it.
+func (b *Bond) dispatch(frame []byte, paths []*bondPath, now int64) (sent bool, wait time.Duration) {
+	wait = bondFullWait
+	tooLarge := 0
+	for _, p := range sendOrder(paths) {
+		if !p.rate.take(len(frame), now) {
+			wait = min(wait, p.rate.waitFor(len(frame), now))
+			continue
+		}
+		binary.BigEndian.PutUint32(frame[1:5], b.nextSeq)
+		err := p.qc.TrySendDatagram(frame)
+		if err == nil {
+			b.nextSeq++
+			// Published after the frame is queued: a ping that reads
+			// committed must only cover frames already in a path's FIFO.
+			b.committed.Store(b.nextSeq)
+			p.txPackets.Add(1)
+			p.txBytes.Add(uint64(len(frame)))
+			return true, 0
+		}
+		p.rate.refund(len(frame))
+		var tl *quic.DatagramTooLargeError
+		if errors.As(err, &tl) {
+			tooLarge++
+		}
+		// queue full, or the connection is gone (it leaves the
+		// candidates once its echoes stop)
+	}
+	if tooLarge == len(paths) {
+		b.queueDrops.Add(1)
+		return true, 0
+	}
+	return false, wait
 }
 
 func (p *bondPath) pingLoop() {
@@ -451,32 +516,34 @@ func (p *bondPath) sendPing() {
 		p.pingCounter = 1
 	}
 	c := p.pingCounter
-	p.pingRing[c%bondPingRing] = pingRecord{counter: c, at: now}
+	p.pingRing[c%bondPingRing] = pingRecord{
+		counter: c, at: now,
+		txPkts: uint32(p.txPackets.Load()), txBytes: p.txBytes.Load(),
+	}
 	p.pingMu.Unlock()
 
 	var flags byte
 	if p.bond.enabled.Load() {
 		flags |= bondFlagWantBond
 	}
-	frame := make([]byte, bondPingLen)
+	fb := p.peerFb.Load()
+	frame := make([]byte, bondPingLenFb)
 	frame[0] = bondPingVersion
 	frame[1] = flags
 	binary.BigEndian.PutUint32(frame[2:6], p.bond.committed.Load())
 	binary.BigEndian.PutUint32(frame[6:10], c)
-	binary.BigEndian.PutUint32(frame[10:14], p.lastPeerCounter.Load())
+	binary.BigEndian.PutUint32(frame[10:14], uint32(fb>>32))
+	binary.BigEndian.PutUint32(frame[14:18], uint32(fb))
 	// Never blocks: a ping must not stall on a dead path, nor be dropped
 	// on a merely busy one (that would look like a dead path to the peer).
 	_ = p.qc.SendDatagramOverflow(frame)
 }
 
-func (p *bondPath) echoSentAt(echo uint32) int64 {
+func (p *bondPath) echoRecord(echo uint32) (pingRecord, bool) {
 	p.pingMu.Lock()
 	defer p.pingMu.Unlock()
 	r := p.pingRing[echo%bondPingRing]
-	if r.counter != echo {
-		return 0
-	}
-	return r.at
+	return r, r.counter == echo && r.at > 0
 }
 
 func (p *bondPath) receiveLoop() {
@@ -495,7 +562,8 @@ func (b *Bond) handle(p *bondPath, data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	p.lastRx.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	p.lastRx.Store(now)
 	p.rxPackets.Add(1)
 	p.rxBytes.Add(uint64(len(data)))
 	switch data[0] {
@@ -506,6 +574,7 @@ func (b *Bond) handle(p *bondPath, data []byte) {
 			return
 		}
 		seq := binary.BigEndian.Uint32(data[1:5])
+		p.rxData.Add(1)
 		b.rx.onData(p, seq, data[bondDataHeaderLen:])
 	case bondPingVersion:
 		if len(data) < bondPingLen {
@@ -518,14 +587,20 @@ func (b *Bond) handle(p *bondPath, data []byte) {
 		if b.role == BondRoleServer {
 			b.peerWants.Store(flags&bondFlagWantBond != 0)
 		}
-		p.lastPeerCounter.Store(counter)
+		// every data frame sent before this ping has been handled by now:
+		// the path is FIFO and this loop sequential
+		p.peerFb.Store(uint64(counter)<<32 | uint64(p.rxData.Load()))
 		if echo != 0 {
-			if at := p.echoSentAt(echo); at > 0 {
+			if rec, ok := p.echoRecord(echo); ok {
 				for {
 					cur := p.lastConfirmed.Load()
-					if at <= cur || p.lastConfirmed.CompareAndSwap(cur, at) {
+					if rec.at <= cur || p.lastConfirmed.CompareAndSwap(cur, rec.at) {
 						break
 					}
+				}
+				if len(data) >= bondPingLenFb {
+					fbRx := binary.BigEndian.Uint32(data[14:18])
+					p.rate.onFeedback(rec.at, rec.txPkts, rec.txBytes, fbRx, now, time.Duration(p.srtt.Load()))
 				}
 			}
 		}
@@ -563,6 +638,12 @@ type BondPathStatus struct {
 	TxBytes   uint64  `json:"txBytes"`
 	RxPackets uint64  `json:"rxPackets"`
 	RxBytes   uint64  `json:"rxBytes"`
+	// rate control: CapMbps 0 = uncapped; loss and delivery of the last
+	// feedback interval of this end's sends on the path
+	CapMbps       float64 `json:"capMbps"`
+	LossPct       float64 `json:"lossPct"`
+	DeliveredMbps float64 `json:"deliveredMbps"`
+	Cuts          uint64  `json:"cuts"`
 }
 
 // BondStatus is a snapshot of a bond for the admin API.
@@ -576,6 +657,9 @@ type BondStatus struct {
 	Late          uint64           `json:"late"`
 	Duplicate     uint64           `json:"duplicate"`
 	Timeouts      uint64           `json:"timeouts"`
+	SendQueue     int              `json:"sendQueue"`
+	QueueDrops    uint64           `json:"queueDrops"`
+	Unbonded      uint64           `json:"unbonded"`
 	Paths         []BondPathStatus `json:"paths"`
 }
 
@@ -590,21 +674,29 @@ func (b *Bond) Status() BondStatus {
 		Late:          b.rx.late.Load(),
 		Duplicate:     b.rx.dup.Load(),
 		Timeouts:      b.rx.timeouts.Load(),
+		SendQueue:     b.q.len(),
+		QueueDrops:    b.queueDrops.Load(),
+		Unbonded:      b.unbonded.Load(),
 	}
 	st.Bonding = b.effective() && len(b.sendCandidates()) > 0
 	b.pathsMu.RLock()
 	for _, p := range b.paths {
+		rs := p.rate.status()
 		st.Paths = append(st.Paths, BondPathStatus{
-			Label:     p.label,
-			Primary:   p.primary,
-			TxAlive:   p.txAlive(now),
-			RxAlive:   p.rxAlive(now),
-			SRTTMs:    float64(p.srtt.Load()) / float64(time.Millisecond),
-			Queue:     p.qc.DatagramSendQueueLen(),
-			TxPackets: p.txPackets.Load(),
-			TxBytes:   p.txBytes.Load(),
-			RxPackets: p.rxPackets.Load(),
-			RxBytes:   p.rxBytes.Load(),
+			CapMbps:       rs.capBps * 8 / 1e6,
+			LossPct:       rs.loss * 100,
+			DeliveredMbps: rs.delivered * 8 / 1e6,
+			Cuts:          rs.cuts,
+			Label:         p.label,
+			Primary:       p.primary,
+			TxAlive:       p.txAlive(now),
+			RxAlive:       p.rxAlive(now),
+			SRTTMs:        float64(p.srtt.Load()) / float64(time.Millisecond),
+			Queue:         p.qc.DatagramSendQueueLen(),
+			TxPackets:     p.txPackets.Load(),
+			TxBytes:       p.txBytes.Load(),
+			RxPackets:     p.rxPackets.Load(),
+			RxBytes:       p.rxBytes.Load(),
 		})
 	}
 	b.pathsMu.RUnlock()

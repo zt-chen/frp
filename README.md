@@ -97,6 +97,18 @@ How it works (details in `pkg/proto/udp/bond.go`):
   counters plus reorder statistics.
 - If the primary address is unreachable at login, frpc logs in over the
   first reachable bond path, and keeps retrying the others as bond paths.
+- Per-path rate control (`pkg/proto/udp/bond_rate.go`): QUIC's BBR, like a
+  BBR flow inside the tunnel, ignores loss, so on an uplink that polices
+  (drops everything above its rate) both keep sending above it; a CN home
+  uplink lost ~20% of a tunneled TCP download this way. Each ping
+  therefore also reports how many bonded frames had arrived on the path
+  (4 more bytes; older peers send and accept the 14-byte ping). From two
+  reports the sender gets the path's exact loss and delivery rate. Loss
+  above 3% caps the path at 97% of what got through; a path held back by
+  its cap with loss under 1% probes upward. Frames wait in the bond's own
+  send queue for the fastest path with budget, spill to the next, and are
+  dropped after 60 ms, so tunneled TCP sees an ordinary bottleneck queue.
+  `frpc bond` shows each path's cap, loss, delivery rate and cuts.
 
 - Primary failover: when nothing arrives on the primary connection for
   `failoverTimeoutSeconds` (default 3) while a bond path is alive, frpc

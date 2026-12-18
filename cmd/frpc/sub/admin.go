@@ -176,11 +176,18 @@ func BondHandler(clientCfg *v1.ClientCommonConfig) error {
 		return nil
 	}
 	s := st.Session
-	fmt.Printf("bonding now: %v  reorder wait: %.0f ms  received: delivered %d, lost %d, late %d, timeouts %d\n\n",
+	fmt.Printf("bonding now: %v  reorder wait: %.0f ms  received: delivered %d, lost %d, late %d, timeouts %d\n",
 		s.Bonding, s.ReorderWaitMs, s.Delivered, s.Lost, s.Late, s.Timeouts)
-	tbl := table.New("Path", "Primary", "Tx alive", "Rx alive", "SRTT ms", "Queue", "Tx pkts", "Tx MB", "Rx pkts", "Rx MB")
+	fmt.Printf("send queue: %d  queue drops: %d  sent unbonded: %d\n\n", s.SendQueue, s.QueueDrops, s.Unbonded)
+	tbl := table.New("Path", "Primary", "Tx alive", "Rx alive", "SRTT ms", "Queue", "Cap Mbit/s", "Loss %", "Deliv Mbit/s", "Cuts",
+		"Tx pkts", "Tx MB", "Rx pkts", "Rx MB")
 	for _, p := range s.Paths {
+		capStr := "-"
+		if p.CapMbps > 0 {
+			capStr = fmt.Sprintf("%.1f", p.CapMbps)
+		}
 		tbl.AddRow(p.Label, p.Primary, p.TxAlive, p.RxAlive, fmt.Sprintf("%.0f", p.SRTTMs), p.Queue,
+			capStr, fmt.Sprintf("%.1f", p.LossPct), fmt.Sprintf("%.1f", p.DeliveredMbps), p.Cuts,
 			p.TxPackets, fmt.Sprintf("%.1f", float64(p.TxBytes)/1e6), p.RxPackets, fmt.Sprintf("%.1f", float64(p.RxBytes)/1e6))
 	}
 	tbl.Print()
