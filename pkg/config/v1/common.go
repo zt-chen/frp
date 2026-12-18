@@ -112,6 +112,16 @@ type QUICBondOptions struct {
 	// first, instead of waiting for transport.quic.maxIdleTimeout. Default
 	// 3; -1 disables (wait for the idle timeout).
 	FailoverTimeoutSeconds int `json:"failoverTimeoutSeconds,omitempty"`
+	// LineCheckSeconds (frpc only): how often frpc checks that each bond
+	// path still leaves by a different public address than the primary.
+	// A long-lived flow stays on whatever line the router put it on, so
+	// after a line drops and comes back (or redials to a new address) a
+	// path can stay on the other line for good. When the two share an
+	// address but a fresh flow to the same server address would leave by
+	// another one, frpc re-dials that path (or, if the primary is the one
+	// stuck, logs in again, at most every 10 minutes). Default 60; -1
+	// disables.
+	LineCheckSeconds int `json:"lineCheckSeconds,omitempty"`
 }
 
 func (c *QUICOptions) Complete() {
@@ -122,6 +132,7 @@ func (c *QUICOptions) Complete() {
 		c.Bond.Enable = lo.ToPtr(true)
 	}
 	c.Bond.FailoverTimeoutSeconds = util.EmptyOr(c.Bond.FailoverTimeoutSeconds, 3)
+	c.Bond.LineCheckSeconds = util.EmptyOr(c.Bond.LineCheckSeconds, 60)
 }
 
 type WebServerConfig struct {

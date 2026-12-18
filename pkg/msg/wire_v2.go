@@ -45,6 +45,8 @@ const (
 	V2TypeNatHoleReport      uint16 = 18
 	V2TypeNewBondPath        uint16 = 19
 	V2TypeNewBondPathResp    uint16 = 20
+	V2TypeBondProbe          uint16 = 21
+	V2TypeBondProbeResp      uint16 = 22
 )
 
 var v2MsgTypeMap = map[uint16]any{
@@ -68,6 +70,8 @@ var v2MsgTypeMap = map[uint16]any{
 	V2TypeNatHoleReport:      NatHoleReport{},
 	V2TypeNewBondPath:        NewBondPath{},
 	V2TypeNewBondPathResp:    NewBondPathResp{},
+	V2TypeBondProbe:          BondProbe{},
+	V2TypeBondProbeResp:      BondProbeResp{},
 }
 
 var v2MsgReflectTypeMap, v2MsgTypeIDMap = buildV2MsgTypeMaps()

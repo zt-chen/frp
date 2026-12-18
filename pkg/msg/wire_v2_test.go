@@ -86,6 +86,8 @@ func TestV2MessageTypeIDsAreStable(t *testing.T) {
 	require.Equal(t, uint16(18), V2TypeNatHoleReport)
 	require.Equal(t, uint16(19), V2TypeNewBondPath)
 	require.Equal(t, uint16(20), V2TypeNewBondPathResp)
+	require.Equal(t, uint16(21), V2TypeBondProbe)
+	require.Equal(t, uint16(22), V2TypeBondProbeResp)
 }
 
 func TestV2MessageFrameEncoding(t *testing.T) {

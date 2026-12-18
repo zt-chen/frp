@@ -40,6 +40,8 @@ const (
 	TypeNatHoleReport      byte = '6'
 	TypeNewBondPath        byte = 'b'
 	TypeNewBondPathResp    byte = '7'
+	TypeBondProbe          byte = 'q'
+	TypeBondProbeResp      byte = '8'
 )
 
 var msgTypeMap = map[byte]any{
@@ -63,6 +65,8 @@ var msgTypeMap = map[byte]any{
 	TypeNatHoleReport:      NatHoleReport{},
 	TypeNewBondPath:        NewBondPath{},
 	TypeNewBondPathResp:    NewBondPathResp{},
+	TypeBondProbe:          BondProbe{},
+	TypeBondProbeResp:      BondProbeResp{},
 }
 
 var TypeNameNatHoleResp = reflect.TypeFor[NatHoleResp]().Name()
@@ -168,6 +172,23 @@ type NewBondPath struct {
 }
 
 type NewBondPathResp struct {
+	Error string `json:"error,omitempty"`
+}
+
+// BondProbe asks frps which address it currently sees the QUIC connection
+// carrying this stream come from: the client's public address on whatever
+// line that connection's flow takes. frpc sends it on its live connections
+// and on short-lived fresh ones to notice a path stuck on the wrong line
+// (see client/bond.go). Authenticated like NewWorkConn; frps answers on the
+// same stream and closes it.
+type BondProbe struct {
+	RunID        string `json:"run_id,omitempty"`
+	PrivilegeKey string `json:"privilege_key,omitempty"`
+	Timestamp    int64  `json:"timestamp,omitempty"`
+}
+
+type BondProbeResp struct {
+	Addr  string `json:"addr,omitempty"`
 	Error string `json:"error,omitempty"`
 }
 

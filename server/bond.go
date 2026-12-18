@@ -40,26 +40,12 @@ func (svr *Service) RegisterBondPath(conn *msg.Conn, m *msg.NewBondPath) error {
 	// work connection naming a valid run id unless the NewWorkConns scope
 	// is configured. With token auth svr.auth.BondVerifier always checks
 	// the signature; otherwise the scope is required.
-	verifier := svr.auth.BondVerifier
-	if verifier == nil && !slices.Contains(svr.cfg.Auth.AdditionalScopes, v1.AuthScopeNewWorkConns) {
-		return errors.New(`quic bonding needs auth.additionalScopes = ["NewWorkConns"] on frps`)
-	}
 	pathQC, ok := netpkg.QuicConnFrom(conn)
 	if !ok {
 		return errors.New("a bond path must be a quic connection")
 	}
-	ctl, ok := svr.ctlManager.GetByID(m.RunID)
-	if !ok {
-		return fmt.Errorf("no client control found for run id [%s]", m.RunID)
-	}
-	if verifier == nil {
-		verifier = ctl.sessionCtx.AuthVerifier
-	}
-	if err := verifier.VerifyNewWorkConn(&msg.NewWorkConn{
-		RunID:        m.RunID,
-		PrivilegeKey: m.PrivilegeKey,
-		Timestamp:    m.Timestamp,
-	}); err != nil {
+	ctl, err := svr.verifyBondAuth(m.RunID, m.PrivilegeKey, m.Timestamp)
+	if err != nil {
 		xl.Warnf("invalid NewBondPath with run id [%s]", m.RunID)
 		return err
 	}
@@ -80,4 +66,50 @@ func (svr *Service) RegisterBondPath(conn *msg.Conn, m *msg.NewBondPath) error {
 	}
 	xl.Infof("[%s] quic bond path joined from %s (primary %s)", m.RunID, pathQC.RemoteAddr(), primaryQC.RemoteAddr())
 	return nil
+}
+
+// verifyBondAuth checks the work-connection signature of a bond message
+// (NewBondPath, BondProbe) and returns the session it names.
+func (svr *Service) verifyBondAuth(runID, privilegeKey string, timestamp int64) (*Control, error) {
+	// A bond path receives part of the session's udp traffic, so its join
+	// must really be authenticated: the session's verifier accepts any
+	// work connection naming a valid run id unless the NewWorkConns scope
+	// is configured. With token auth svr.auth.BondVerifier always checks
+	// the signature; otherwise the scope is required.
+	verifier := svr.auth.BondVerifier
+	if verifier == nil && !slices.Contains(svr.cfg.Auth.AdditionalScopes, v1.AuthScopeNewWorkConns) {
+		return nil, errors.New(`quic bonding needs auth.additionalScopes = ["NewWorkConns"] on frps`)
+	}
+	ctl, ok := svr.ctlManager.GetByID(runID)
+	if !ok {
+		return nil, fmt.Errorf("no client control found for run id [%s]", runID)
+	}
+	if verifier == nil {
+		verifier = ctl.sessionCtx.AuthVerifier
+	}
+	if err := verifier.VerifyNewWorkConn(&msg.NewWorkConn{
+		RunID:        runID,
+		PrivilegeKey: privilegeKey,
+		Timestamp:    timestamp,
+	}); err != nil {
+		return nil, err
+	}
+	return ctl, nil
+}
+
+// ProbeBondPath answers a BondProbe: the address the QUIC connection
+// carrying conn currently comes from (quic-go follows NAT rebinding, so
+// this is the flow's present public address, not the one it started on).
+func (svr *Service) ProbeBondPath(conn *msg.Conn, m *msg.BondProbe) (string, error) {
+	if !lo.FromPtrOr(svr.cfg.Transport.QUIC.Bond.Enable, true) {
+		return "", errors.New("quic bonding is disabled on this server")
+	}
+	qc, ok := netpkg.QuicConnFrom(conn)
+	if !ok {
+		return "", errors.New("a bond probe must come over quic")
+	}
+	if _, err := svr.verifyBondAuth(m.RunID, m.PrivilegeKey, m.Timestamp); err != nil {
+		return "", err
+	}
+	return qc.RemoteAddr().String(), nil
 }

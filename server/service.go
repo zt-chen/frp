@@ -534,6 +534,19 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			return acceptedConn.conn.WriteMsg(resp)
 		})
 		conn.Close() // the join stream only; the quic connection stays
+	case *msg.BondProbe:
+		resp := &msg.BondProbeResp{}
+		addr, err := svr.ProbeBondPath(acceptedConn.conn, m)
+		if err != nil {
+			xl.Warnf("bond probe error: %v", err)
+			resp.Error = util.GenerateResponseErrorString("invalid BondProbe", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient))
+		} else {
+			resp.Addr = addr
+		}
+		_ = writeWithDeadline(conn, connWriteTimeout, func() error {
+			return acceptedConn.conn.WriteMsg(resp)
+		})
+		conn.Close() // the probe stream only; the quic connection stays
 	case *msg.NewVisitorConn:
 		if err = svr.RegisterVisitorConn(conn, m, acceptedConn.wireProtocol); err != nil {
 			xl.Warnf("register visitor conn error: %v", err)
