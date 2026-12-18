@@ -57,10 +57,12 @@ quicDatagrams = true   # unreliable datagram fast path (negotiated per proxy)
 
 ```toml
 # frpc.toml — frps needs the new binary, no config (transport.quic.bond.enable
-# defaults to true there; set false to refuse bond paths)
+# defaults to true there; set false to refuse bond paths). With token auth
+# frps always checks the join's signature, even without NewWorkConns in its
+# own auth.additionalScopes; with OIDC it requires that scope.
 serverAddr = "vps.example.org"
 serverPort = 710                               # primary path, e.g. routed via uplink 1
-auth.additionalScopes = ["NewWorkConns"]       # required on both sides for bonding
+auth.additionalScopes = ["NewWorkConns"]       # required on frpc (signs the bond join)
 transport.protocol = "quic"
 transport.quic.bond.paths = ["vps.example.org:711"]   # extra path(s), e.g. routed via uplink 2
 #transport.quic.bond.enable = true             # startup state of the runtime switch

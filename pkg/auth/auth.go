@@ -17,6 +17,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
@@ -88,7 +89,13 @@ type Verifier interface {
 
 type ServerAuth struct {
 	Verifier Verifier
-	key      []byte
+	// BondVerifier checks quic bond path joins (msg.NewBondPath). With the
+	// token method it always verifies the work-connection signature, even
+	// when auth.additionalScopes lacks NewWorkConns: a bond path receives
+	// part of the session's traffic. nil for other methods (frps then
+	// requires the NewWorkConns scope).
+	BondVerifier Verifier
+	key          []byte
 }
 
 func (a *ServerAuth) EncryptionKey() []byte {
@@ -109,10 +116,15 @@ func BuildServerAuth(cfg *v1.AuthServerConfig) (*ServerAuth, error) {
 		}
 		resolved.Token = token
 	}
-	return &ServerAuth{
+	sa := &ServerAuth{
 		Verifier: NewAuthVerifier(resolved),
 		key:      []byte(resolved.Token),
-	}, nil
+	}
+	if resolved.Method == v1.AuthMethodToken {
+		scopes := append(slices.Clone(resolved.AdditionalScopes), v1.AuthScopeNewWorkConns)
+		sa.BondVerifier = NewTokenAuth(scopes, resolved.Token)
+	}
+	return sa, nil
 }
 
 func NewAuthVerifier(cfg v1.AuthServerConfig) (authVerifier Verifier) {

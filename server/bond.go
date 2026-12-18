@@ -36,10 +36,13 @@ func (svr *Service) RegisterBondPath(conn *msg.Conn, m *msg.NewBondPath) error {
 		return errors.New("quic bonding is disabled on this server")
 	}
 	// A bond path receives part of the session's udp traffic, so its join
-	// must really be authenticated: without the NewWorkConns scope
-	// VerifyNewWorkConn accepts anything that names a valid run id.
-	if !slices.Contains(svr.cfg.Auth.AdditionalScopes, v1.AuthScopeNewWorkConns) {
-		return errors.New(`quic bonding needs auth.additionalScopes = ["NewWorkConns"] on frps and frpc`)
+	// must really be authenticated: the session's verifier accepts any
+	// work connection naming a valid run id unless the NewWorkConns scope
+	// is configured. With token auth svr.auth.BondVerifier always checks
+	// the signature; otherwise the scope is required.
+	verifier := svr.auth.BondVerifier
+	if verifier == nil && !slices.Contains(svr.cfg.Auth.AdditionalScopes, v1.AuthScopeNewWorkConns) {
+		return errors.New(`quic bonding needs auth.additionalScopes = ["NewWorkConns"] on frps`)
 	}
 	pathQC, ok := netpkg.QuicConnFrom(conn)
 	if !ok {
@@ -49,7 +52,10 @@ func (svr *Service) RegisterBondPath(conn *msg.Conn, m *msg.NewBondPath) error {
 	if !ok {
 		return fmt.Errorf("no client control found for run id [%s]", m.RunID)
 	}
-	if err := ctl.sessionCtx.AuthVerifier.VerifyNewWorkConn(&msg.NewWorkConn{
+	if verifier == nil {
+		verifier = ctl.sessionCtx.AuthVerifier
+	}
+	if err := verifier.VerifyNewWorkConn(&msg.NewWorkConn{
 		RunID:        m.RunID,
 		PrivilegeKey: m.PrivilegeKey,
 		Timestamp:    m.Timestamp,
